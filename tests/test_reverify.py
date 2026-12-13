@@ -1,13 +1,12 @@
 """Tests for the close-the-loop re-verify core."""
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 
 import inspector.server as server
 from inspector.assertions import Assertion, AssertionKind
 from inspector.models import ActionType, Element, Finding, SessionRecord, Surface
-from inspector.reverify import load_actions, mark_fixed, replay_actions, signature_present
+from inspector.reverify import load_actions, replay_actions, signature_present
 from inspector.trace import TraceRecorder
 
 
@@ -65,14 +64,12 @@ def test_load_actions(tmp_path):
     assert load_actions(str(tmp_path)) == [{"type": "click", "coords": [1, 2]}]
 
 
-def test_mark_fixed(tmp_path):
-    fdir = tmp_path / "findings"
-    fdir.mkdir()
-    (fdir / "f1.json").write_text(json.dumps(
-        {"id": "f1", "summary": "Save crashed at line 8", "status": "open"}))
-    n = mark_fixed(str(tmp_path), "Save crashed at line 99", fixed=True)  # digits collapse
-    assert n == 1
-    assert json.loads((fdir / "f1.json").read_text())["status"] == "fixed"
+def test_missing_repro_never_verifies(tmp_path):
+    from inspector.reverify import verify_fix
+    for data in ("", "invalid", '{"type":"click","result":"error"}'):
+        (tmp_path / "actions.jsonl").write_text(data)
+        result = verify_fix(None, "/repo", str(tmp_path), "Save crashed")
+        assert result["status"] == "inconclusive" and result["actions_replayed"] == 0
 
 
 class _Sess:
@@ -229,7 +226,7 @@ def test_a_finding_off_the_landing_page_is_now_reached_and_judged(monkeypatch):
     out = verify_fix_spec(None, "/repo", _routed_spec(route), "Save silently fails")
 
     assert app.acts[0] == "navigate" and app.url == route   # we went to the bug's screen
-    assert out["status"] == "fixed" and out["oracle"] is True
+    assert out["status"] == "verified" and out["oracle"] is True
     assert out["steps_replayed"] == 1 and out["route"] == route
 
 
@@ -353,16 +350,14 @@ def test_oracle_survives_the_trace_round_trip_and_decides_the_verdict(monkeypatc
     assert spec.steps[0].locator == "Save"          # the repro replays semantically
     assert spec.oracle[0].target == "Saved"         # ...and the oracle came back intact
 
-    # the old signature check would still say "still_present" — the oracle must win
-    monkeypatch.setattr("inspector.reverify.collect_findings",
-                        lambda session: [{"summary": finding.summary}])
+    monkeypatch.setattr("inspector.reverify.collect_findings", lambda session: [])
 
     from inspector.reverify import verify_fix_spec
 
     fixed_app = _ReplaySession(texts=["Saved"])
     _stub_manager(monkeypatch, fixed_app)
     out = verify_fix_spec(None, "/repo", spec, finding.summary)
-    assert out["status"] == "fixed" and out["oracle"] is True
+    assert out["status"] == "verified" and out["oracle"] is True
     assert fixed_app.acts == ["click"]               # the repro really was replayed
 
     # and the same oracle failing means the bug is still there
@@ -382,3 +377,10 @@ def test_no_oracle_falls_back_to_signature_matching(monkeypatch, tmp_path):
     _stub_manager(monkeypatch, _ReplaySession(texts=["Saved"]))
     out = verify_fix_spec(None, "/repo", finding.repro_spec, finding.summary)
     assert out["status"] == "still_present" and "oracle" not in out
+
+
+def test_ios_signature_excludes_ephemeral_pid_and_thread():
+    a = "2026-12-13 02:13:55.443 Df App[28284:25e6beb] Fatal error: Index out of range"
+    b = "2026-12-13 02:16:54.030 Df App[34178:25ef758] Fatal error: Index out of range"
+    assert signature_present([{"summary": a}], b)
+    assert not signature_present([{"summary": a}], b.replace("Index out of range", "nil value"))

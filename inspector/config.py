@@ -72,13 +72,17 @@ class Config:
     replicate_api_token: str | None = None
     anthropic_api_key: str | None = None
 
-    # Detector: "replicate" (hosted OmniParser) | "http" (self-hosted) | "local"
-    detector_backend: str = "replicate"
+    # DOM/accessibility first. Only an explicit vision fallback can send a screenshot.
+    detector_backend: str = "local"
+    vision_model: str = ""
+    openai_api_key: str | None = None
+    gemini_api_key: str | None = None
+    mlx_endpoint: str = "http://127.0.0.1:8080"
     omniparser_endpoint: str | None = None
     omniparser_ref: str = DEFAULT_OMNIPARSER_REF
 
-    # Driver: the brain for the one-call `test_app` autopilot. "replicate" only for now.
-    driver_backend: str = "auto"  # auto → Claude when a key is present, else replicate
+    # The test_app autopilot is independent of element detection.
+    driver_backend: str = "auto"
     driver_ref: str = DEFAULT_DRIVER_REF
     # Anthropic-brain model (when driver_backend="anthropic"). Frontier by default: the
     # brain IS the quality ceiling of an autonomous run, and a smarter model that finds
@@ -198,7 +202,11 @@ class Config:
             e2b_api_key=os.getenv("E2B_API_KEY"),
             replicate_api_token=os.getenv("REPLICATE_API_TOKEN"),
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
-            detector_backend=_env("INSPECTOR_DETECTOR", default="replicate") or "replicate",
+            vision_model=_env("INSPECTOR_VISION_MODEL") or "",
+            openai_api_key=_env("OPENAI_API_KEY"),
+            gemini_api_key=_env("GEMINI_API_KEY"),
+            mlx_endpoint=_env("INSPECTOR_MLX_URL") or cls.mlx_endpoint,
+            detector_backend=(_env("INSPECTOR_DETECTOR") or "").strip().lower() or cls.detector_backend,
             omniparser_endpoint=_env("INSPECTOR_OMNIPARSER_URL"),
             omniparser_ref=_env("INSPECTOR_OMNIPARSER_REF", default=DEFAULT_OMNIPARSER_REF) or DEFAULT_OMNIPARSER_REF,
             driver_backend=_env("INSPECTOR_DRIVER", default="auto") or "auto",

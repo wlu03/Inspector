@@ -22,6 +22,7 @@ class LoopGuard:
         self.max_wall_clock_s = max_wall_clock_s
         self.no_progress_limit = no_progress_limit
         self.iterations = 0
+        self.terminal_reason = ""
         self.start = time.time()
         self._last_hash: str | None = None
         self._repeat = 0
@@ -42,6 +43,8 @@ class LoopGuard:
 
     def exhausted(self) -> str | None:
         """Return a stop reason if a guardrail tripped, else None."""
+        if self.terminal_reason:
+            return self.terminal_reason
         if self.iterations >= self.max_iterations:
             return "max_iterations"
         if time.time() - self.start >= self.max_wall_clock_s:

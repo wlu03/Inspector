@@ -4,9 +4,11 @@ import json
 import os
 import shlex
 import threading
+import uuid
 
 from ..config import Config
 from ..models import ActionType, Element, Surface
+from ..perception.geometry import visible_bbox
 from ..planes.macos import MacOSPlane
 from .base import InputAction, SurfaceAdapter
 
@@ -15,14 +17,13 @@ _INTERACTIVE_ROLES = {
     "button", "textfield", "securetextfield", "searchfield", "switch", "cell",
     "link", "slider", "stepper", "segmentedcontrol", "tab", "tabbar", "menuitem",
     "checkbox", "radiobutton", "textview", "picker", "pickerwheel", "keyboard",
-    "popupbutton", "image",
+    "popupbutton",
 }
 # HID usage codes for `idb ui key`.
 _HID_KEYS = {
     "enter": 40, "return": 40, "tab": 43, "space": 44, "delete": 42,
     "backspace": 42, "escape": 41, "up": 82, "down": 81, "left": 80, "right": 79,
 }
-_A11Y_MIN_INTERACTIVE = 2  # below this, the tree is opaque (webview/canvas) → merge vision
 _DEFAULT_POINTS = (393, 852)  # iPhone 15-class default until idb describe refines it
 
 
@@ -101,19 +102,20 @@ def first_iphone_udid(list_devices_json: str) -> str | None:
 
 
 def all_iphone_udids(list_devices_json: str) -> list[str]:
-    """All available iPhone simulator UDIDs (ordered). Pure — the pool a parallel fleet
-    draws distinct devices from so agents don't collide on one simulator."""
-    out: list[str] = []
+    """Prefer booted iPhones, preserving simulator order within each group."""
+    running: list[str] = []
+    idle: list[str] = []
     try:
         data = json.loads(list_devices_json)
         for _runtime, devices in (data.get("devices") or {}).items():
             for dev in devices:
                 if dev.get("isAvailable", True) and "iPhone" in (dev.get("name") or ""):
                     if dev.get("udid"):
-                        out.append(dev["udid"])
+                        group = running if dev.get("state") == "Booted" else idle
+                        group.append(dev["udid"])
     except Exception:
         pass
-    return out
+    return running + idle
 
 
 # Distinct simulators handed out one-per-agent so a parallel/multi-agent run boots a
@@ -141,24 +143,30 @@ def _frame_of(node: dict) -> tuple[float, float, float, float] | None:
     return None
 
 
-def parse_describe_all(describe_all_json: str, w_pts: int, h_pts: int) -> list[Element]:
-    """Parse `idb ui describe-all --json` into Element[] (bbox as 0..1 point-ratios). Pure."""
+def _visible_nodes(describe_all_json: str, w_pts: int, h_pts: int):
+    """Marks and value read-back share the same filtered node order."""
     try:
         nodes = json.loads(describe_all_json)
-    except Exception:
-        return []
-    if not isinstance(nodes, list) or not w_pts or not h_pts:
-        return []
-    out: list[Element] = []
+    except (TypeError, ValueError):
+        return
+    if not isinstance(nodes, list):
+        return
     for node in nodes:
         if not isinstance(node, dict):
             continue
         frame = _frame_of(node)
-        if frame is None:
+        if not frame:
             continue
         x, y, w, h = frame
-        if w <= 0 or h <= 0:
-            continue
+        bbox = visible_bbox(x, y, x + w, y + h, w_pts, h_pts)
+        if bbox:
+            yield node, bbox
+
+
+def parse_describe_all(describe_all_json: str, w_pts: int, h_pts: int) -> list[Element]:
+    """Parse idb accessibility frames relative to the simulator's point dimensions."""
+    out: list[Element] = []
+    for node, bbox in _visible_nodes(describe_all_json, w_pts, h_pts):
         label = (node.get("AXLabel") or node.get("AXValue") or node.get("title")
                  or node.get("help") or "")
         role = str(node.get("type") or node.get("role_description") or node.get("role") or "")
@@ -166,68 +174,26 @@ def parse_describe_all(describe_all_json: str, w_pts: int, h_pts: int) -> list[E
         enabled = bool(node.get("enabled", True))
         interactive = enabled and (role in _INTERACTIVE_ROLES)
         out.append(Element(
-            id=0, label=str(label).strip(), role=role,
-            bbox=[x / w_pts, y / h_pts, (x + w) / w_pts, (y + h) / h_pts],
+            id=len(out), label=str(label).strip(), role=role,
+            bbox=bbox,
             interactivity=interactive, source="a11y",
+            selector=str(node.get("AXUniqueId") or node.get("identifier") or ""),
         ))
     return out
 
 
-def describe_value_at(describe_all_json: str, index: int) -> dict:
-    """The AXValue/AXLabel of the element at `index` (same filter/order as
-    parse_describe_all) — the live VALUE for the input-integrity oracle. Pure."""
-    try:
-        nodes = json.loads(describe_all_json)
-    except Exception:
-        return {}
-    if not isinstance(nodes, list):
-        return {}
-    valid = []
-    for node in nodes:
-        if not isinstance(node, dict):
-            continue
-        frame = _frame_of(node)
-        if frame is None or frame[2] <= 0 or frame[3] <= 0:
-            continue
-        valid.append(node)
-    if 0 <= index < len(valid):
-        n = valid[index]
-        return {
-            "value": str(n.get("AXValue") or ""),
-            "label": str(n.get("AXLabel") or ""),
-            "role": str(n.get("type") or n.get("role") or ""),
-        }
+def describe_value_at(
+    describe_all_json: str, index: int, point_size: tuple[int, int] = _DEFAULT_POINTS,
+) -> dict:
+    """Read the control at a Set-of-Mark index for the input-integrity check."""
+    for i, (node, _) in enumerate(_visible_nodes(describe_all_json, *point_size)):
+        if i == index:
+            return {
+                "value": str(node.get("AXValue") or ""),
+                "label": str(node.get("AXLabel") or ""),
+                "role": str(node.get("type") or node.get("role") or ""),
+            }
     return {}
-
-
-def _iou(a: list[float], b: list[float]) -> float:
-    ax1, ay1, ax2, ay2 = a
-    bx1, by1, bx2, by2 = b
-    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
-    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
-    iw, ih = max(0.0, ix2 - ix1), max(0.0, iy2 - iy1)
-    inter = iw * ih
-    if inter <= 0:
-        return 0.0
-    area_a = max(0.0, ax2 - ax1) * max(0.0, ay2 - ay1)
-    area_b = max(0.0, bx2 - bx1) * max(0.0, by2 - by1)
-    union = area_a + area_b - inter
-    return inter / union if union > 0 else 0.0
-
-
-def merge_elements(a11y: list[Element], vision: list[Element], iou_thresh: float = 0.3) -> list[Element]:
-    """Keep all a11y elements; append vision elements that don't overlap one. Pure."""
-    merged = list(a11y)
-    for v in vision:
-        if not any(_iou(v.bbox, e.bbox) > iou_thresh for e in a11y):
-            merged.append(v)
-    return _renumber(merged)
-
-
-def _renumber(els: list[Element]) -> list[Element]:
-    for i, e in enumerate(els):
-        e.id = i
-    return els
 
 
 def idb_tap_cmd(idb: str, udid: str, x: int, y: int) -> str:
@@ -250,25 +216,25 @@ def idb_key_cmd(idb: str, udid: str, code: int) -> str:
 # ---------------- the adapter ----------------
 
 class IOSAdapter(SurfaceAdapter):
-    """iOS apps via the Simulator inside a tart macOS VM (simctl + idb over SSH).
-
-    Grounding is hybrid: native a11y tree (idb describe-all) primary, OmniParser SoM
-    fallback for opaque webview/canvas screens. Clicks always go through pixels
-    (Element.center_px), so the pure-computer-use action path is unchanged.
-    """
+    """Drive a simulator over simctl + idb, locally or over SSH."""
 
     surface = Surface.IOS
     REMOTE_APP_DIR = "/tmp/inspector-app"
-    LOG_FILE = "/tmp/inspector_ios.log"
+
 
     def __init__(self, config: Config):
         self.config = config
+        self.LOG_FILE = f"/tmp/inspector_ios_{uuid.uuid4().hex}.log"
+        self._stderr_seen = 0
+        self._application = ""
         self.plane = MacOSPlane(
             base_image=config.macos_base_image, host=config.macos_host,
             user=config.macos_user, ssh_key=config.macos_ssh_key,
             local=(config.execution == "local"),
         )
         self.udid: str | None = config.macos_ios_udid
+        self._booted_here = False
+        self._claimed_here = False
         self.bundle_id: str | None = None
         self._idb = config.ios_idb_bin  # idb client binary (py3.10-3.12; not 3.14)
         self._flutter_bin = config.flutter_bin  # flutter binary for Flutter builds
@@ -276,7 +242,6 @@ class IOSAdapter(SurfaceAdapter):
         self._app_process: str | None = None  # executable name → log-stream predicate
         self._point_size: tuple[int, int] = _DEFAULT_POINTS
         self._log_seen = 0
-        self._detector = None  # lazy OmniParser, only for the webview fallback-merge
         self.project = None
 
     # --- lifecycle ---
@@ -321,14 +286,12 @@ class IOSAdapter(SurfaceAdapter):
                                  or app_path.rsplit("/", 1)[-1].removesuffix(".app"))
             if self.bundle_id:
                 self.plane.run_sync(
-                    f"xcrun simctl launch {self.udid} {shlex.quote(self.bundle_id)}", timeout=60,
+                    f"xcrun simctl launch --stderr={self.LOG_FILE}.stderr {self.udid} {shlex.quote(self.bundle_id)}", timeout=60,
                 )
 
     def is_ready(self, timeout_s: float = 180.0) -> bool:
         if not self.udid:
             return False
-        # block until the device is fully booted
-        self.plane.run_sync(f"xcrun simctl bootstatus {self.udid} -b", timeout=int(timeout_s))
         # refine the point size from idb (the point-vs-pixel contract)
         r = self.plane.run_sync(f"{self._idb} describe --udid {self.udid} --json", timeout=30)
         if r and r.stdout:
@@ -340,7 +303,7 @@ class IOSAdapter(SurfaceAdapter):
     # --- perception / action ---
     def screenshot(self) -> bytes:
         # simctl returns ONLY the device framebuffer — no desktop chrome, no crop.
-        return self.plane.screenshot()
+        return self.plane.screenshot(self.udid) if self.udid else b""
 
     def screen_size(self) -> tuple[int, int]:
         # POINTS, not the screenshot's pixels — so center_px maps ratios to idb taps.
@@ -348,57 +311,59 @@ class IOSAdapter(SurfaceAdapter):
 
     def input(self, action: InputAction) -> None:
         if not self.udid:
-            return
+            raise RuntimeError("No simulator selected")
+
+        def dispatch(cmd):
+            result = self.plane.run_sync(cmd)
+            if result is None or result.exit_code:
+                raise RuntimeError("idb did not deliver the input")
+
         t = action.type
         idb = self._idb
         if t == ActionType.CLICK:
-            self.plane.run_sync(idb_tap_cmd(idb, self.udid, action.x, action.y))
+            dispatch(idb_tap_cmd(idb, self.udid, action.x, action.y))
         elif t == ActionType.DOUBLE_CLICK:
-            self.plane.run_sync(idb_tap_cmd(idb, self.udid, action.x, action.y))
-            self.plane.run_sync(idb_tap_cmd(idb, self.udid, action.x, action.y))
+            dispatch(idb_tap_cmd(idb, self.udid, action.x, action.y))
+            dispatch(idb_tap_cmd(idb, self.udid, action.x, action.y))
         elif t == ActionType.TYPE:
             if action.x is not None and action.y is not None:
-                self.plane.run_sync(idb_tap_cmd(idb, self.udid, action.x, action.y))  # focus first
-            self.plane.run_sync(idb_text_cmd(idb, self.udid, action.text or ""))
+                dispatch(idb_tap_cmd(idb, self.udid, action.x, action.y))  # focus first
+            dispatch(idb_text_cmd(idb, self.udid, action.text or ""))
         elif t == ActionType.KEY:
             code = _HID_KEYS.get((action.key or "").lower())
-            if code is not None:
-                self.plane.run_sync(idb_key_cmd(idb, self.udid, code))
+            if code is None:
+                raise ValueError("Unsupported iOS key")
+            dispatch(idb_key_cmd(idb, self.udid, code))
         elif t == ActionType.SCROLL:
             w, h = self._point_size
             cx, cy = w // 2, h // 2
             dy = h // 3 if action.direction == "down" else -h // 3
-            self.plane.run_sync(idb_swipe_cmd(idb, self.udid, cx, cy, cx, cy - dy))
+            dispatch(idb_swipe_cmd(idb, self.udid, cx, cy, cx, cy - dy))
         elif t == ActionType.DRAG:
-            self.plane.run_sync(idb_swipe_cmd(idb, self.udid, action.x, action.y, action.to_x, action.to_y))
+            dispatch(idb_swipe_cmd(idb, self.udid, action.x, action.y, action.to_x, action.to_y))
         elif t == ActionType.WAIT:
             pass
 
     def detect_elements(self, screenshot: bytes) -> list[Element] | None:
-        """a11y tree (idb describe-all) primary; OmniParser fallback-merge on opaque screens."""
         if not self.udid:
             return None
         r = self.plane.run_sync(f"{self._idb} ui describe-all --udid {self.udid} --json", timeout=30)
-        if r is None or not (r.stdout or "").strip():
-            return None  # idb unavailable → pure OmniParser path
-        w, h = self._point_size
-        a11y = parse_describe_all(r.stdout, w, h)
-        if not a11y:
-            return None  # nothing usable → OmniParser
-        if len([e for e in a11y if e.interactivity]) >= _A11Y_MIN_INTERACTIVE:
-            return _renumber(a11y)  # rich native tree
-        vision = self._vision_detect(screenshot)  # opaque (webview/canvas) → merge
-        return merge_elements(a11y, vision) if vision else _renumber(a11y)
+        if not r or not r.stdout:
+            return None
+        elements = parse_describe_all(r.stdout, *self._point_size)
+        app = next((e for e in elements if e.role == "application"), None)
+        if app:
+            identity = app.selector or app.label
+            if (app.label.casefold() in {"springboard", "home screen"} or
+                    identity == "com.apple.springboard" or
+                    (self._application and identity != self._application)):
+                return []
+            self._application = identity
+        return elements or None
 
     def rendered_elements(self) -> list[str]:
-        """a11y labels of the interactive elements actually on screen (oracle source)."""
-        if not self.udid:
-            return []
-        r = self.plane.run_sync(f"{self._idb} ui describe-all --udid {self.udid} --json", timeout=30)
-        if r is None or not (r.stdout or "").strip():
-            return []
-        w, h = self._point_size
-        return [e.label for e in parse_describe_all(r.stdout, w, h) if e.interactivity and e.label]
+        elements = self.detect_elements(b"") or []
+        return [e.label for e in elements if e.interactivity and e.label]
 
     def control_state(self, element_id: int) -> dict:
         """Live AXValue/AXLabel of the element at element_id — the read-back source for
@@ -408,7 +373,7 @@ class IOSAdapter(SurfaceAdapter):
         r = self.plane.run_sync(f"{self._idb} ui describe-all --udid {self.udid} --json", timeout=30)
         if r is None or not (r.stdout or "").strip():
             return {}
-        return describe_value_at(r.stdout, element_id)
+        return describe_value_at(r.stdout, element_id, self._point_size)
 
     def logs(self) -> list[str]:
         r = self.plane.run_sync(f"cat {self.LOG_FILE} 2>/dev/null || true", timeout=15)
@@ -418,13 +383,23 @@ class IOSAdapter(SurfaceAdapter):
             self._log_seen = 0
         new = lines[self._log_seen:]
         self._log_seen = len(lines)
+        if self.bundle_id:
+            err = self.plane.run_sync(f"cat {self.LOG_FILE}.stderr 2>/dev/null || true", timeout=10)
+            lines = (err.stdout if err and err.stdout else "").splitlines()
+            new.extend(lines[self._stderr_seen:])
+            self._stderr_seen = len(lines)
         return new
 
     def teardown(self) -> None:
-        if self.udid:
-            self.plane.run_sync(f"xcrun simctl shutdown {self.udid} 2>/dev/null || true", timeout=30)
+        if self.udid and self._booted_here:
+            self.plane.run_sync(f"xcrun simctl shutdown {shlex.quote(self.udid)}", timeout=30)
+            self._booted_here = False
+        if self.udid and self._claimed_here:
             with _sim_lock:
                 _sim_claimed.discard(self.udid)   # return it to the pool
+            self._claimed_here = False
+        if self.udid:
+            self.plane.run_sync(f"rm -f {self.LOG_FILE} {self.LOG_FILE}.stderr", timeout=10)
         self.plane.stop()
 
     # --- helpers ---
@@ -432,6 +407,11 @@ class IOSAdapter(SurfaceAdapter):
         """Claim a simulator no other agent in this process is using, so a parallel run
         boots a FLEET. Creates a fresh sim if the available pool is exhausted."""
         with _sim_lock:
+            if self.udid:
+                if self.udid in _sim_claimed:
+                    raise RuntimeError(f"Simulator {self.udid} is already in use by Inspector")
+                _sim_claimed.add(self.udid)
+                return self.udid
             r = self.plane.run_sync("xcrun simctl list devices available -j", timeout=30)
             for u in all_iphone_udids(r.stdout if r and r.stdout else ""):
                 if u not in _sim_claimed:
@@ -448,14 +428,20 @@ class IOSAdapter(SurfaceAdapter):
         return None
 
     def _ensure_device(self) -> None:
+        self.udid = self._claim_udid()
         if not self.udid:
-            self.udid = self._claim_udid()
-        if self.udid:
-            self.plane.run_sync(f"xcrun simctl boot {self.udid} 2>/dev/null || true", timeout=120)
-            # Demo mode: pop the Simulator window so you can WATCH the app being driven.
-            # (Driving still goes through simctl/idb — the window is just for viewing.)
-            if os.environ.get("INSPECTOR_SHOW_SIMULATOR") == "1":
-                self.plane.run_sync("open -a Simulator", timeout=30)
+            raise RuntimeError("No iPhone simulator available. Install an iOS runtime in Xcode.")
+        self._claimed_here = True
+        udid = shlex.quote(self.udid)
+        # simctl boot fails on an already-booted phone. Only a successful boot
+        # gives this session ownership. Wait before installing the app in either case.
+        boot = self.plane.run_sync(f"xcrun simctl boot {udid}", timeout=120)
+        self._booted_here = boot is not None and boot.exit_code == 0
+        status = self.plane.run_sync(f"xcrun simctl bootstatus {udid}", timeout=180)
+        if not status or status.exit_code:
+            raise RuntimeError(f"Simulator {udid} did not finish booting")
+        if os.environ.get("INSPECTOR_SHOW_SIMULATOR") == "1":
+            self.plane.run_sync("open -a Simulator", timeout=30)
 
     def _apple_build_cmd(self, app_dir: str) -> str:
         """Regenerate the xcodegen project (if any), detect the scheme, and build.
@@ -511,15 +497,6 @@ class IOSAdapter(SurfaceAdapter):
             f"xcrun simctl spawn {self.udid} log stream --style compact --level error "
             f"{pred}> {self.LOG_FILE} 2>&1"
         )
-
-    def _vision_detect(self, screenshot: bytes) -> list[Element]:
-        try:
-            if self._detector is None:
-                from ..perception.detector import OmniParserDetector
-                self._detector = OmniParserDetector(self.config)
-            return self._detector.detect(screenshot)
-        except Exception:
-            return []
 
 
 def _detect_ios_project(repo_path: str):

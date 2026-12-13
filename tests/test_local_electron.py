@@ -917,3 +917,55 @@ def test_get_adapter_local_vs_vm_electron():
     # rather than failing deep inside the e2b client.
     vm = Config(execution="vm", e2b_api_key="e2b_test")
     assert isinstance(get_adapter(Surface.ELECTRON, vm), ElectronAdapter)
+
+
+def test_dom_clips_to_viewport_and_assigns_dense_ids():
+    els = parse_dom_elements([
+        {"x": -50, "y": 40, "w": 30, "h": 50},
+        {"x": "nan", "y": 0, "w": 5, "h": 3},
+        {"x": -10, "y": 40, "w": 30, "h": 50},
+        {"x": 90, "y": 90, "w": 20, "h": 20},
+    ], 100, 100)
+    assert [(e.id, e.bbox) for e in els] == [(0, [0, .4, .2, .9]), (1, [.9, .9, 1, 1])]
+
+
+@pytest.mark.parametrize("surface,port", [(Surface.WEB, 9222), (Surface.ELECTRON, 9223)])
+def test_sandbox_cropped_dom_marks_land_in_desktop_coordinates(surface, port):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    a = get_adapter(surface, Config(execution="vm", e2b_api_key="test"))
+    a._window_rect = (10, 20, 800, 600)
+    a._last_crop = (10, 20, 800, 580)  # bottom 20px offscreen
+    a.sandbox = Mock()
+    a.sandbox.run_sync.return_value = SimpleNamespace(stdout=json.dumps({
+        "height": 280, "scale": 2,
+        "elements": [{"label": "Go", "x": 20, "y": 50, "w": 40, "h": 20}],
+    }))
+    target, = a.detect_elements(b"")
+    assert str(port) in a.sandbox.run_sync.call_args.args[0]
+    x, y = target.center_px(*a.screen_size())
+    a.input(InputAction(ActionType.CLICK, x=x, y=y))
+    # (10,20) origin + 40px of chrome + (40,60) CSS px at 2x
+    a.sandbox.left_click.assert_called_once_with(90, 180)
+    assert a.rendered_elements() == ["Go"]
+    a.sandbox.run_sync.side_effect = OSError("sandbox down")
+    assert a.detect_elements(b"") is None
+
+
+def test_browser_chrome_resizing_after_launch_does_not_stretch_marks():
+    import io
+
+    from PIL import Image
+
+    raw = io.BytesIO()
+    Image.new("RGB", (1280, 756), "white").save(raw, "PNG")
+    cdp = _FakeCDP(eval_value="[1280,756]")
+    cdp.screenshot = lambda: raw.getvalue()
+    a = _adapter(cdp)
+    a._viewport = (1280, 813)
+    assert a.screenshot() == raw.getvalue()
+    assert a.screen_size() == (1280, 756)
+    cdp.eval_value = '[{"label":"Save","x":10,"y":600,"w":80,"h":40}]'
+    mark, = a.detect_elements(raw.getvalue())
+    assert mark.center_px(*a.screen_size()) == (50, 620)

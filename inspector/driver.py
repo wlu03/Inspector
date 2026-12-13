@@ -464,50 +464,102 @@ class ReplicateDriver:
         return str(out)
 
 
-_FIELD_HINTS = ("name", "email", "search", "input", "your ", "text", "message", "address")
+def words(label: str) -> set[str]:
+    return set(re.findall(r"\w+", label.lower())) - {
+        "a", "the", "and", "to", "on", "test", "app", "user", "button", "in", "it", "with"
+    }
+
+
+def is_field(el: Element) -> bool:
+    if el.role == "input":
+        return el.input_type in ("", "text", "search", "email", "tel", "number", "url")
+    if el.role in ("textbox", "textarea", "textfield", "searchfield", "edittext", "textview"):
+        return True
+    return el.role in ("", "text", "icon") and bool(
+        words(el.label) & {"name", "email", "search", "input", "message", "address"}
+    )
+
+
+def control_key(el: Element) -> tuple:
+    """An ID only identifies a mark in one frame. Prefer durable app identifiers."""
+    return (el.role, el.selector or el.href or el.caption or el.label.strip().casefold())
+
+
+def is_nav(el: Element) -> bool:
+    return el.role in ("a", "link", "tab") or bool(el.href)
+
+
+def field_value(el: Element) -> str:
+    hint = (el.caption + " " + el.label + " " + el.input_type).lower()
+    if "email" in hint or "@" in hint:
+        return "inspector@example.test"
+    if words(hint) & {"price", "quantity", "amount", "qty"}:
+        return "12"
+    if el.input_type in ("number", "tel") or "name" in hint and el.source == "a11y":
+        return "007"
+    if el.input_type == "url":
+        return "https://example.test"
+    return "Alex Lee"
 
 
 class HeuristicDriver:
-    """No-LLM explorer: visit each interactive element once (type into fields,
-    click everything else), then `done`. Satisfies the same `decide` interface, so
-    it doubles as a fallback when the VLM stalls — guaranteeing the loop makes
-    real progress instead of spinning on unparseable replies.
-    """
+    """Prioritize the requested route and finish its forms before leaving it."""
 
     def __init__(self):
         self._visited: set[tuple] = set()
-        self._field_n = 0  # which adversarial payload to push into the next field
+        self.screen = ""
+        self.destinations: set[str] = set()
+        self._field_n = 0
 
     def decide(self, som, elements, goal, history, logs) -> Decision:
         from .adversarial import adversarial_value
 
+        intent = words(goal)
+        options = []
+        occurrences = {}
         for el in elements:
-            if not getattr(el, "interactivity", False):
+            if not el.interactivity or el.href == "external":
                 continue
-            # de-dup by on-screen position (stable), not label — a text field's label
-            # changes as it fills in, which otherwise makes us re-click it forever
-            # instead of advancing to the next control (e.g. the Save button).
-            sig = (round((el.bbox[0] + el.bbox[2]) / 2, 2), round((el.bbox[1] + el.bbox[3]) / 2, 2))
-            if sig in self._visited:
+            name = (el.caption + " " + el.label).lower()
+            if el.input_type in ("password", "file") or el.role == "securetextfield":
                 continue
-            self._visited.add(sig)
-            label = (el.label or "").strip().lower()
-            if any(w in label for w in _FIELD_HINTS):
-                # push a DIFFERENT breaking value into each field (empty, injection,
-                # overflow, unicode, …) instead of one benign string everywhere.
-                name, payload = adversarial_value(self._field_n)
+            if re.search(r"\b(password|card number|sign out|log out|delete|remove|purchase|pay|place order|cancel subscription|clear|share)\b", name):
+                continue
+            identity = control_key(el)
+            ordinal = occurrences[identity] = occurrences.get(identity, 0) + 1
+            key = ("nav" if is_nav(el) else self.screen, identity, ordinal)
+            if key in self._visited or (el.href and el.href in self.destinations):
+                continue
+            match = len(words(name) & intent)
+            if is_nav(el):
+                priority = 100 + match if match else 20
+            elif is_field(el):
+                priority = 70 + match
+            elif re.search(r"\b(save|continue|submit|add|apply|next)\b", name):
+                priority = 60 + match
+            elif match:
+                priority = 50 + match
+            elif el.primary or (el.role == "button" and el.label.lower() in ("off", "on")):
+                priority = 35
+            elif re.search(r"\b(details|about|profile|settings)\b", name):
+                priority = 30
+            elif el.role in ("select", "switch") or el.input_type in ("checkbox","radio"):
+                continue  # exercised by the state probes
+            else:
+                priority = 10
+            options.append((priority, key, el))
+        if not options:
+            return Decision(action=DONE, reason="no eligible unvisited controls here")
+        _, key, el = max(options, key=lambda x: x[0])
+        self._visited.add(key)
+        if is_field(el):
+            value = field_value(el)
+            if not el.source:  # unlabeled vision controls have no field type
+                _, value = adversarial_value(self._field_n)
                 self._field_n += 1
-                return Decision(
-                    action="type", target_id=el.id, text=payload,
-                    expectation="the field validates/escapes the input without crashing",
-                    reason=f"adversarial input ({name}) into field {label!r}",
-                )
-            return Decision(
-                action="click", target_id=el.id,
-                expectation="the click does something visible",
-                reason=f"click {label!r}" if label else "click element",
-            )
-        return Decision(action=DONE, reason="explored all interactive elements")
+            return Decision(action="type", target_id=el.id, text=value,
+                            reason=f"fill {el.label!r}", expectation="input is retained")
+        return Decision(action="click", target_id=el.id, reason=f"open {el.label!r}")
 
     def judge_missing_element(self, candidate, rendered: list[str], screenshot: bytes) -> dict:
         # no model to reason about conditional rendering → don't surface (avoid noise).
@@ -515,13 +567,13 @@ class HeuristicDriver:
 
     def verify_finding(self, finding: dict, screenshot: bytes) -> dict:
         # no brain to refute → keep the finding as-is (don't silently drop evidence).
-        return {"confirmed": True, "reason": "heuristic mode — not verified"}
+        return {"confirmed": None, "reason": "heuristic mode — not verified"}
 
     def plan(self, som: bytes, elements, goal: str) -> list[dict]:
         # no brain → one part per nav-ish element (links/tabs), else the whole app.
         parts = [{"name": (e.label or "").strip()[:40], "goal": f"test {e.label!r}"}
                  for e in elements
-                 if getattr(e, "interactivity", False) and (e.role or "") in ("link", "tab")
+                 if getattr(e, "interactivity", False) and is_nav(e)
                  and (e.label or "").strip()]
         return parts[:6] or [{"name": "app", "goal": goal}]
 
@@ -694,7 +746,7 @@ class AnthropicDriver:
 def get_driver(config: Config):
     backend = config.driver_backend
     if backend == "auto":  # prefer the Claude brain when a key is present
-        backend = "anthropic" if config.anthropic_api_key else "replicate"
+        backend = "anthropic" if config.anthropic_api_key else "heuristic"
     if backend == "anthropic":
         # Claude brain when it decides; heuristic exploration when it stalls.
         return FallbackDriver(AnthropicDriver(config), HeuristicDriver())

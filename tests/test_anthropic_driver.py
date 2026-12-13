@@ -74,8 +74,8 @@ def test_auto_prefers_anthropic_with_key():
     assert isinstance(drv, FallbackDriver) and isinstance(drv.primary, AnthropicDriver)
 
 
-def test_auto_falls_back_to_replicate_without_key():
-    drv = get_driver(Config(driver_backend="auto", anthropic_api_key=None))
+def test_replicate_driver_is_explicit():
+    drv = get_driver(Config(driver_backend="replicate", replicate_api_token="test"))
     assert isinstance(drv, FallbackDriver) and isinstance(drv.primary, ReplicateDriver)
 
 

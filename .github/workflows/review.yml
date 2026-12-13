@@ -1,0 +1,36 @@
+name: Inspector preview
+on:
+  pull_request:
+    paths:
+      - 'inspector/**'
+      - 'examples/sample-buggy-app/**'
+      - 'action.yml'
+      - '.github/workflows/review.yml'
+permissions:
+  contents: read
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ./
+        with:
+          dist: examples/sample-buggy-app
+  comment:
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    needs: review
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Link the run without executing PR code in this job
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          gh pr comment "$PR_NUMBER" --repo "$GITHUB_REPOSITORY" \
+            --body "Inspector tested the sample preview. [View annotations and download the HTML replay, video and findings]($url)."

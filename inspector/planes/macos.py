@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import shlex
 import subprocess
 import time
 from dataclasses import dataclass
@@ -137,13 +138,13 @@ class MacOSPlane(ExecutionPlane):
             capture_output=True, timeout=900,
         )
 
-    def screenshot(self) -> bytes:
-        """PNG of the booted simulator. simctl writes to a file (its `-` stdout mode
-        returns nothing), so capture to a temp file then base64 it (binary through an
-        ssh/subprocess pipe corrupts)."""
-        path = "/tmp/inspector_ios_shot.png"
+    def screenshot(self, udid: str = "booted") -> bytes:
+        """Capture the same simulator idb is driving, including in parallel runs."""
         r = self.run_sync(
-            f"xcrun simctl io booted screenshot {path} >/dev/null 2>&1 && base64 -i {path}",
+            'shot=$(mktemp -d) || exit 1; '
+            "trap 'rm -f \"$shot/frame.png\"; rmdir \"$shot\"' EXIT; "
+            f'xcrun simctl io {shlex.quote(udid)} screenshot "$shot/frame.png" '
+            '>/dev/null 2>&1 && base64 -i "$shot/frame.png"',
             timeout=60,
         )
         if r is None:

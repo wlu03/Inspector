@@ -142,6 +142,7 @@ def _row(s: dict) -> str:
         dot, verdict = "dot-unknown", "review"
     else:
         dot, verdict = "dot-pass", "clean"
+    screens = f" · {int(s['screens'])} screens" if s.get("screens") else ""
     is_fail = verdict in ("fail", "error")  # drives the "only failures" filter
     replay = s.get("replay_path")
     link = (
@@ -164,7 +165,7 @@ def _row(s: dict) -> str:
         f"<td data-sort='{_e((s.get('goal') or '').lower())}'><div class='goal'>{_e(s.get('goal') or '(no goal)')}</div>"
         f"<div class='sub2'>{ident}</div></td>"
         f"<td data-sort='{sev_score}'>{_sev_badges(sev)}</td>"
-        f"<td class='mono sub2' data-sort='{s.get('n_actions', 0)}'>{s.get('n_actions', 0)} steps · {s.get('n_frames', 0)} frames</td>"
+        f"<td class='mono sub2' data-sort='{s.get('n_actions', 0)}'>{s.get('n_actions', 0)} steps · {s.get('n_frames', 0)} frames{screens}</td>"
         f"<td class='sub2' data-sort='{_e(s.get('created_at') or '')}'>{_e(created)}</td>"
         f"<td>{link}</td>"
         "</tr>"

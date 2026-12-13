@@ -2,7 +2,7 @@
 
 Drives a local Electron/Chrome renderer over a WebSocket — screenshot, input,
 console capture, network capture, and DOM eval — all through one channel, no OS-level
-tools (xdotool/cliclick/screencapture). Shared by local Electron and (later) local web.
+tools (xdotool/cliclick/screencapture). Shared by local Electron and web.
 """
 
 from __future__ import annotations
@@ -15,6 +15,7 @@ import time
 import urllib.parse
 
 from ..models import Element
+from ..perception.geometry import visible_bbox
 
 # CDP Input.dispatchKeyEvent wants DOM key names.
 _KEY_MAP = {
@@ -23,18 +24,83 @@ _KEY_MAP = {
     "up": "ArrowUp", "down": "ArrowDown", "left": "ArrowLeft", "right": "ArrowRight",
 }
 
-# Returns a JSON string of visible interactive elements with CSS-pixel rects.
-DOM_ELEMENTS_JS = r"""JSON.stringify(
-  [...document.querySelectorAll('button,a,input,select,textarea,[role=button],[role=link],[role=tab],[role=checkbox],[role=switch],[onclick],[tabindex]')]
-    .filter(el => { const s = getComputedStyle(el);
-      return s.display!=='none' && s.visibility!=='hidden' && el.offsetParent!==null; })
-    .map(el => { const r = el.getBoundingClientRect();
-      return { label: (el.innerText||el.value||el.getAttribute('aria-label')||
-                       el.getAttribute('placeholder')||el.getAttribute('title')||'').trim().slice(0,80),
-               role: (el.getAttribute('role')||el.tagName||'').toLowerCase(),
-               x: r.x, y: r.y, w: r.width, h: r.height }; })
-    .filter(e => e.w>1 && e.h>1)
-)"""
+# Marks and state read-back must index the exact same set of controls. Test
+# the clipped center, since that's where the adapter will send the click.
+_DOM_TARGETS_JS = r"""(() => {
+  const targets = [];
+  const selector = 'button,a[href],input,select,textarea,summary,[contenteditable=true],' +
+    '[role=button],[role=link],[role=tab],[role=checkbox],[role=switch],[role=radio],' +
+    '[role=menuitem],[role=option],[role=slider],[role=textbox],[role=combobox],[onclick],[tabindex]';
+  for (const el of document.querySelectorAll(selector + ',div,span')) {
+    // A custom toggle may only have addEventListener and cursor:pointer.
+    // Ignore descendants inheriting the cursor from the real control.
+    if (!el.matches(selector) && (getComputedStyle(el).cursor !== 'pointer' ||
+        (el.parentElement && getComputedStyle(el.parentElement).cursor === 'pointer') ||
+        el.closest(selector))) continue;
+    if (el.matches(':disabled,[aria-disabled=true]') || el.closest('[inert]')) continue;
+    const r = el.getBoundingClientRect();
+    const x = Math.max(0, r.left), y = Math.max(0, r.top);
+    const w = Math.min(innerWidth, r.right) - x, h = Math.min(innerHeight, r.bottom) - y;
+    if (w <= 1 || h <= 1) continue;
+    const style = getComputedStyle(el);
+    if (style.visibility !== 'visible' || style.opacity === '0' || style.pointerEvents === 'none')
+      continue;
+    const hit = document.elementFromPoint(x + w/2, y + h/2);
+    if (!hit || !el.contains(hit)) continue;
+    targets.push({el, x, y, w, h});
+  }
+  return targets;
+})()"""
+
+_DOM_RECTS_JS = _DOM_TARGETS_JS + r""".map(({el, x, y, w, h}) => {
+  let selector = '';
+  for (const attr of ['data-testid','data-test','id','name']) {
+    const v = el.getAttribute(attr);
+    if (!v || v.length>128) continue;
+    const css = '[' + attr + '="' + CSS.escape(v) + '"]';
+    if (document.querySelectorAll(css).length === 1) { selector = css; break; }
+  }
+  if (!selector) {
+    // Repeated row actions often carry an app-defined record ID.
+    for (const attr of el.attributes) {
+      if (!/^data-[a-z][a-z0-9-]*$/.test(attr.name) || !attr.value || attr.value.length > 80) continue;
+      const css = el.localName + '[' + attr.name + '="' + CSS.escape(attr.value) + '"]';
+      if (document.querySelectorAll(css).length === 1) { selector = css; break; }
+    }
+  }
+  // React dev builds retain source info on the nearest owning Fiber.
+  let component = '';
+  const key = Object.keys(el).find(k => k.startsWith('__reactFiber$'));
+  let fiber = key && el[key];
+  for (let n = 0; fiber && n < 32; n++, fiber = fiber.return) {
+    const src = fiber._debugSource;
+    if (typeof src?.fileName === 'string' && Number.isInteger(src.lineNumber)) {
+      component = src.fileName + ':' + src.lineNumber;
+      break;
+    }
+  }
+  const link = el.closest('a[href]');
+  if (!selector && link === el) {
+    const css = 'a[href="' + CSS.escape(link.getAttribute('href')) + '"]';
+    if (document.querySelectorAll(css).length === 1) selector = css;
+  }
+  return {
+    label: String(el.getAttribute('aria-label') || el.innerText || el.getAttribute('placeholder') ||
+          el.getAttribute('title') || el.labels?.[0]?.innerText ||
+          (el.type !== 'password' && el.value) || '').trim().slice(0,80),
+    role: (el.getAttribute('role') || el.tagName || '').toLowerCase(), x, y, w, h,
+    input_type: el.tagName === 'INPUT' ? el.type : '',
+    caption: (el.labels?.[0]?.innerText || '').trim().slice(0,80),
+    primary: el.matches('button.primary,button[type=submit],input[type=submit]'),
+    href: link ? (link.origin === location.origin && !link.target && !link.hasAttribute('download')
+                     ? link.pathname + link.search + link.hash : 'external') : '',
+    selector, component
+  };
+})"""
+DOM_ELEMENTS_JS = f"JSON.stringify({_DOM_RECTS_JS})"
+# Sandbox screenshots include window chrome outside the CSS viewport.
+DOM_WINDOW_JS = ("JSON.stringify({height:innerHeight,scale:devicePixelRatio,elements:"
+                 + _DOM_RECTS_JS + "})")
 
 
 # Leaf-ish static text (the displayed values/labels the interactive selector misses —
@@ -153,22 +219,20 @@ def control_state_js(index: int) -> str:
     """JS reading the i-th interactive element's structured state — SAME selector +
     filters as DOM_ELEMENTS_JS, so the index matches the Element id parse assigns."""
     return (r"""(function(i){
-      const els = [...document.querySelectorAll('button,a,input,select,textarea,[role=button],[role=link],[role=tab],[role=checkbox],[role=switch],[onclick],[tabindex]')]
-        .filter(el => { const s = getComputedStyle(el);
-          return s.display!=='none' && s.visibility!=='hidden' && el.offsetParent!==null; })
-        .filter(el => { const r = el.getBoundingClientRect(); return r.width>1 && r.height>1; });
-      const el = els[i]; if(!el) return JSON.stringify({});
+      const el = TARGETS[i]?.el;
+      if (!el) return JSON.stringify({});
+      const value = el.type !== 'password' && 'value' in el ? el.value : null;
       return JSON.stringify({
         role: (el.getAttribute('role')||el.tagName||'').toLowerCase(),
-        text: (el.innerText||el.value||'').trim().slice(0,80),
-        value: ('value' in el) ? el.value : null,
+        text: String(el.innerText || value || '').trim().slice(0,80),
+        value,
         checked: (el.type==='checkbox'||el.type==='radio') ? !!el.checked : null,
         pressed: el.getAttribute('aria-pressed'),
         ariaChecked: el.getAttribute('aria-checked'),
         selected: el.getAttribute('aria-selected'),
         expanded: el.getAttribute('aria-expanded'),
       });
-    })(INDEX)""").replace("INDEX", str(int(index)))
+    })(INDEX)""").replace("INDEX", str(int(index))).replace("TARGETS", _DOM_TARGETS_JS)
 
 
 def parse_dom_elements(raw, vw: int, vh: int) -> list[Element]:
@@ -177,7 +241,7 @@ def parse_dom_elements(raw, vw: int, vh: int) -> list[Element]:
     Like the iOS a11y tree, this is a native element source — exact CSS-pixel rects
     normalized by the viewport, so SoM/loop/driver are unchanged. source='dom'.
     """
-    if not vw or not vh:
+    if vw <= 0 or vh <= 0:
         return []
     try:
         items = json.loads(raw) if isinstance(raw, str) else raw
@@ -186,19 +250,23 @@ def parse_dom_elements(raw, vw: int, vh: int) -> list[Element]:
     if not isinstance(items, list):
         return []
     out: list[Element] = []
-    for i, e in enumerate(items):
+    for e in items:
         if not isinstance(e, dict):
             continue
         try:
             x, y, w, h = float(e["x"]), float(e["y"]), float(e["w"]), float(e["h"])
         except (KeyError, TypeError, ValueError):
             continue
-        if w <= 0 or h <= 0:
+        bbox = visible_bbox(x, y, x + w, y + h, vw, vh)
+        if not bbox:
             continue
         out.append(Element(
-            id=i, label=str(e.get("label", "")), role=str(e.get("role", "")),
-            bbox=[x / vw, y / vh, (x + w) / vw, (y + h) / vh],
+            id=len(out), label=str(e.get("label", "")), role=str(e.get("role", "")),
+            bbox=bbox,
             interactivity=True, source="dom",
+            selector=str(e.get("selector") or ""), component=str(e.get("component") or ""),
+            primary=bool(e.get("primary")), input_type=str(e.get("input_type") or ""), caption=str(e.get("caption") or ""),
+            href=str(e.get("href") or ""),
         ))
     return out
 
@@ -397,6 +465,11 @@ class CDPClient:
         p = msg.get("params") or {}
         if m == "Runtime.consoleAPICalled":
             args = " ".join(str(a.get("value", a.get("description", ""))) for a in p.get("args", []))
+            frames = (p.get("stackTrace") or {}).get("callFrames", [])
+            if p.get("type") == "error" and frames and frames[0].get("url"):
+                frame = frames[0]
+                args += (f"\n    at {frame['url']}:{frame.get('lineNumber', 0)+1}:"
+                         f"{frame.get('columnNumber', 0)+1}")
             self._console.append(f"[console.{p.get('type')}] {args}")
         elif m == "Runtime.exceptionThrown":
             d = p.get("exceptionDetails", {})
@@ -525,9 +598,32 @@ class CDPClient:
         self._cmd("Input.insertText", {"text": text or ""})
 
     def key(self, key_name: str) -> None:
+        if key_name == "SelectNext":
+            # Native picker keyboard behavior varies by OS and headless mode.
+            ok = self.evaluate("""(() => {
+              const el = document.activeElement;
+              if (!(el instanceof HTMLSelectElement) || el.disabled || el.multiple) return false;
+              const next = [...el.options].find(o => !o.matches(':disabled')
+                  && o.value !== el.value && o.value);
+              if (!next) return false;
+              el.selectedIndex = next.index;
+              for (const type of ['input', 'change']) el.dispatchEvent(new Event(type, {bubbles:true}));
+              return true;
+            })()""")
+            if not ok:
+                raise RuntimeError("No alternative select option available")
+            return
+        if key_name == "SelectAll":
+            self._cmd("Input.dispatchKeyEvent", {"type": "rawKeyDown", "key": "a",
+                                                "commands": ["SelectAll"]})
+            self._cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": "a"})
+            return
         k = _KEY_MAP.get((key_name or "").lower(), key_name)
-        self._cmd("Input.dispatchKeyEvent", {"type": "keyDown", "key": k})
-        self._cmd("Input.dispatchKeyEvent", {"type": "keyUp", "key": k})
+        code = {"Tab": 9, "Enter": 13, "Escape": 27, "Backspace": 8, "End": 35,
+                "ArrowDown": 40, "ArrowUp": 38}.get(k)
+        payload = {"key": k, **({"windowsVirtualKeyCode": code} if code else {})}
+        for phase in ("keyDown", "keyUp"):
+            self._cmd("Input.dispatchKeyEvent", {"type": phase, **payload})
 
     def scroll(self, x: int, y: int, dy: int) -> None:
         self._cmd("Input.dispatchMouseEvent",
@@ -801,6 +897,24 @@ class CDPClient:
         r = self._cmd("Runtime.evaluate",
                       {"expression": expr, "returnByValue": True, "awaitPromise": await_promise})
         return (r.get("result") or {}).get("value")
+
+    def inert_buttons(self) -> list[str]:
+        """Report native buttons without a default action or a listener on the event path."""
+        expression = _DOM_TARGETS_JS + r""".filter(({el}) => {
+          if (el.tagName !== 'BUTTON' || el.disabled || el.form ||
+              el.closest('a,summary,[contenteditable]') || el.hasAttribute('popovertarget') ||
+              el.hasAttribute('commandfor') || el.hasAttribute('is')) return false;
+          for (let n = el; n; n = n.parentNode || n.defaultView) {
+            const events = getEventListeners(n);
+            if (n.onclick || Object.keys(events).some(t =>
+                /^(click|dblclick|mouse|pointer|touch|key|focus)/.test(t))) return false;
+          }
+          return !el.children.length && el.innerText.trim();
+        }).map(({el}) => el.innerText.trim().slice(0,80))"""
+        result = self._cmd("Runtime.evaluate", {
+            "expression": expression, "includeCommandLineAPI": True, "returnByValue": True,
+        }).get("result", {}).get("value")
+        return result if isinstance(result, list) else []
 
     def inject_axe(self) -> str:
         """Define `window.axe` from the vendored source; return '' on success, else why.

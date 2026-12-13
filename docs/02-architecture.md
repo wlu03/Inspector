@@ -1,12 +1,11 @@
 # 02 — Architecture
 
-## The decision that shapes everything: where grounding lives
+## Where element detection lives
 
-Inspector plugs into a frontier coding agent that is **already a strong vision-language model**. So Inspector does **not** host its own grounding LLM. Instead:
-
-> Inspector runs cheap **element detection** (OmniParser-style YOLOv8 + Florence-2 captions) to produce a **Set-of-Mark** screenshot — numbered boxes over clickable elements — and returns that + the element list to the host agent. The **host agent picks element #N**; Inspector maps #N → bbox center → click.
-
-Benefits: no GPU-hosted frontier model, grounding-by-ID is far more reliable than raw-coordinate guessing (which scores <2% on dense UIs), and it cleanly realizes "MCP = eyes+hands, host = brain."
+The surface adapter reads the DOM or native accessibility tree. Inspector draws
+numbered boxes on a screenshot and returns the image and elements to the host
+agent. The agent picks an ID and the adapter clicks the center of that box.
+Only explicitly configured vision backends receive screenshots for detection.
 
 ## The multimodal abstraction: one `SurfaceAdapter` interface
 
@@ -17,6 +16,7 @@ SurfaceAdapter:
    launch(repo)        # boot the app in its runtime
    is_ready() -> bool  # interactive yet?
    screenshot() -> png
+   detect_elements(png) -> list[Element] | None
    input(action)       # click / type / tap / swipe
    logs() -> stream    # crash / error signal
    teardown()
@@ -24,7 +24,7 @@ SurfaceAdapter:
 
 Adding a surface = writing one adapter. The MCP tools, session manager, perception (detector→SoM), action dispatcher, detection engine, trace recorder, and loop controller are all written **once** against this interface. See [04 — Core Loop](04-core-loop.md) for each adapter's backend and [08 — Build Plan](08-roadmap.md) for the full inventory.
 
-## System topology
+## Optional sandbox topology
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
@@ -37,7 +37,7 @@ Adding a surface = writing one adapter. The MCP tools, session manager, percepti
 │  CONTROL PLANE — Inspector MCP server + Orchestrator                 │
 │  • MCP tool layer (launch / observe / act / verify / report / stop)│
 │  • Session manager (handles, state machine, task IDs)              │
-│  • Element detector service (OmniParser/YOLOv8 → Set-of-Mark)      │
+│  • DOM or accessibility tree → Set-of-Mark                    │
 │  • Detection engine (log parse, visual-diff, error classify)      │
 │  • Finding store + replay-trace recorder                          │
 │  • Loop controller + guardrails                                   │
@@ -68,14 +68,14 @@ Adding a surface = writing one adapter. The MCP tools, session manager, percepti
 | Session manager | Lifecycle, state machine, Tasks | Build | [03](03-mcp-contract.md) |
 | Surface adapters ×4 (web/Electron/Android/iOS) | Implement `launch/is_ready/screenshot/input/logs` per surface | Build (core IP) | [04](04-core-loop.md) |
 | Sandbox substrate | Virtual desktop + input/capture | **Buy** (E2B Desktop) | [02](#two-planes) |
-| Element detector | Screenshot → Set-of-Mark | Buy/host (OmniParser) | [04](04-core-loop.md) |
+| Element detector | DOM or accessibility frames → Set-of-Mark | Local with optional OmniParser | [04](04-core-loop.md) |
 | Action dispatcher | element-ID/coords → input event per surface | Build | [04](04-core-loop.md) |
 | Detection engine | crashes/errors + visual anomalies | Build | [05](05-detection-and-feedback.md) |
 | Finding store + trace | Structured findings + replay artifacts | Build | [05](05-detection-and-feedback.md), [06](06-data-schema.md) |
 | Loop controller | caps, no-progress, confidence, PR-gate | Build | [05](05-detection-and-feedback.md) |
 | Dashboard | View runs, replays, history | Build (later) | [07](07-dashboard.md) |
 
-## Deployment
+## Proposed hosted deployment
 
 - **Control plane:** npm/pip package for local stdio use; hosted service for cloud agents and CI.
 - **Linux execution plane:** E2B-managed sandboxes (or self-hosted Firecracker microVMs). Element detector co-located as a small service.

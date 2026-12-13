@@ -6,7 +6,7 @@
 launch → observe → [host decides] → act → verify-after-act → detect → report → (host fixes) → re-verify
 ```
 
-1. **launch** — boot the app in the sandbox, wait until genuinely interactive.
+1. **launch** — launch the app locally or in the configured sandbox, wait until genuinely interactive.
 2. **observe** — screenshot → element detector → Set-of-Mark; return annotated image + element list + recent logs.
 3. **host decides** — the host coding agent (frontier VLM) picks the next action, referencing element IDs.
 4. **act** — map ID → bbox center → input event (per surface). Return the post-action screenshot + `changed`.
@@ -15,27 +15,29 @@ launch → observe → [host decides] → act → verify-after-act → detect �
 7. **report** — structured finding + replay trace handed back to the host.
 8. **host fixes & re-verifies** — host edits code, calls the loop again until green.
 
-## Grounding: Set-of-Mark, not raw coordinates
+## Set-of-Mark detection
 
-- **Detector:** OmniParser V2 — YOLOv8 detects interactive elements, Florence-2 captions them. Cheap (CPU / small GPU), not a frontier LLM.
-- **Set-of-Mark (SoM):** overlay numbered bounding boxes on the screenshot. The host model selects a **number**, which maps to a ground-truth bbox — far more reliable than predicting an `(x, y)`.
-- **Alternative / upgrade path:** UI-TARS (end-to-end GUI grounding model) if SoM selection proves insufficient on a surface.
-- **Fallback:** raw `coords` only when the detector misses an element (custom canvas/WebGL). Expect this to be the weak spot.
+`Session._mark_frame` asks the adapter for controls on every observation and
+after each action. The adapter measures visible bounds in its input coordinates.
+Inspector clips the boxes to the frame, converts them to ratios and draws a
+number for each element. An ID is the position in the current element list.
 
-## Action space (8 primitives)
+The default `local` detector never sends a screenshot to a model. When an adapter
+returns `None` or only static elements, an explicitly configured OmniParser
+fallback can supply controls. An empty list suppresses fallback, for example
+after the Android launcher replaces a crashed app. The agent can always provide
+raw `coords` for custom rendering. See [configuration](12-accounts-and-services.md).
 
-Standard computer-use action set, dispatched to the right backend per surface:
+## Action space
 
-`click · double_click · type · scroll · drag · key · move · wait`
+| Surface | Bounds | Input | Capture | Logs |
+| --- | --- | --- | --- | --- |
+| Web and Electron | DOM rectangles | CDP mouse and keyboard | CDP screenshot | Renderer console and network |
+| Android | UI Automator XML | adb input | adb screencap | logcat |
+| iOS | idb accessibility frames | idb in points | simctl screenshot | Simulator log stream |
 
-| Surface | Backend (input) | Backend (capture) | Log tap |
-|---|---|---|---|
-| Web | xdotool (browser) | scrot | dev-server stdout/stderr + (optional) browser console |
-| Electron | xdotool | scrot | main/renderer stdout/stderr |
-| Android | adb / UiAutomator | adb screencap | logcat |
-| iOS | simctl / idb | simctl io screenshot | idevicesyslog |
-
-E2B Desktop's SDK already exposes `screenshot()`, `left_click/double_click/right_click`, `move_mouse(x,y)`, `drag`, `scroll`, `write(text)`, `press(key)` — so the Linux input/capture layer is orchestration, not new code.
+Sandboxed web and Electron sessions project DOM rectangles into a cropped
+desktop screenshot and translate actions back into desktop coordinates.
 
 ## Surface adapters (the core IP)
 
@@ -53,7 +55,7 @@ Compose multiple signals; only emit `READY` when the app is truly interactive:
 - **Android:** `adb wait-for-device` + focused activity.
 - **all:** log-pattern matcher ("Local: http://…", "compiled successfully", "Metro waiting on…").
 
-## Reliability strategy (no DOM, pure computer-use)
+## Reliability strategy
 
 1. **Grounding-by-ID** (SoM) over coordinate-guessing.
 2. **Verify-after-act** on every action (the screen-changed check).

@@ -19,7 +19,7 @@ def verify_findings(session, driver) -> dict:
     if verifier is None or not os.path.isdir(fdir):
         return {"verified": 0, "dismissed": 0, "trusted": 0}
 
-    verified = dismissed = trusted = 0
+    verified = dismissed = trusted = unreviewed = 0
     for name in sorted(os.listdir(fdir)):
         if not name.endswith(".json"):
             continue
@@ -31,7 +31,7 @@ def verify_findings(session, driver) -> dict:
             continue
 
         # a deterministic log-tap finding carries the raw log line — it's a fact, trust it
-        if finding.get("logs"):
+        if finding.get("logs") or finding.get("check") or (finding.get("repro_spec") or {}).get("oracle"):
             trusted += 1
             continue
 
@@ -39,11 +39,13 @@ def verify_findings(session, driver) -> dict:
         try:
             verdict = verifier(finding, shot) or {}
         except Exception:
-            verified += 1  # a verifier hiccup shouldn't silently drop a finding
             continue
 
-        if verdict.get("confirmed"):
-            finding["status"] = "verified"
+        if not isinstance(verdict.get("confirmed"), bool):
+            unreviewed += 1
+            continue
+        if verdict["confirmed"]:
+            finding["review"] = "confirmed"  # The defect is confirmed, the fix is still open.
             verified += 1
         else:
             finding["status"] = "dismissed"
@@ -53,7 +55,10 @@ def verify_findings(session, driver) -> dict:
             dismissed += 1
         _save(path, finding)
 
-    return {"verified": verified, "dismissed": dismissed, "trusted": trusted}
+    counts = {"verified": verified, "dismissed": dismissed, "trusted": trusted}
+    if unreviewed:
+        counts["unreviewed"] = unreviewed
+    return counts
 
 
 def confirmed_findings(session) -> list[dict]:

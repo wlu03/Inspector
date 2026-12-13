@@ -478,6 +478,7 @@ def write_replay_html(session_dir: str) -> str:
     findings = _read_dir_json(os.path.join(session_dir, "findings"))
     sess = _read_json(os.path.join(session_dir, "session.json"))
     run = _read_json(os.path.join(session_dir, "run.json"))
+    run["campaign"] = _read_json(os.path.join(session_dir, "campaign.json"))
     media = _media_tag(session_dir)
     out = os.path.join(session_dir, "index.html")
     with open(out, "w") as f:
@@ -597,6 +598,24 @@ def _build_html(sess, frames, actions, findings, media: str = "", run: dict | No
         p.append("<div class='summary'>" + sev_chips + "</div>")
 
     # --- the scrubber: frame slider + cursor/finding overlay + error timeline ---
+    campaign = (run or {}).get("campaign") or {}
+    if campaign:
+        cov = campaign.get("coverage", {})
+        p.append("<section class='section'><h2>Test coverage</h2>")
+        p.append(f"<p>{len(cov.get('screens', []))} screens visited · "
+                 f"{int(cov.get('screens_audited', 0))} DOM audits · "
+                 f"{int(cov.get('controls_exercised', 0))} controls exercised</p>")
+        for phase in campaign.get("rounds", []):
+            counts = " · ".join(f"{n} {key}" for key, n in phase["counts"].items())
+            p.append(f"<details><summary>{_e(phase['name'].title())} · {_e(counts)}</summary><ol>")
+            for case in phase["scenarios"]:
+                idx = _frame_index(frames, case.get("frame"))
+                link = f"<button onclick='setIdx({idx})'>frame {idx}</button>" if idx >= 0 else ""
+                p.append(f"<li>{link} <b>{_e(case['status'])}</b> {_e(case['screen'])} "
+                         f"{_e(case['scenario'])} — {_e(case['evidence'])}</li>")
+            p.append("</ol></details>")
+        p.append("</section>")
+
     if frames:
         last = len(frames) - 1
         bug_nav = (

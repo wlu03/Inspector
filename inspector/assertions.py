@@ -19,6 +19,9 @@ from pydantic import BaseModel
 
 
 class AssertionKind(str, Enum):
+    HEADING = "heading"
+    ACTIVATION = "activation"
+    VALIDATION = "validation"  # explicit rejection of invalid input
     TEXT = "text"          # some text is present/absent on screen
     ROLE = "role"          # an element with this ARIA role exists
     VALUE = "value"        # the element `on` has this value
@@ -153,7 +156,7 @@ def _cmp_num(actual: int, expected, op: AssertionOp) -> bool:
 
 
 def evaluate_assertion(a: Assertion, *, texts=None, elements=None, url=None,
-                       states=None, network=None,
+                       states=None, network=None, notice=None, inert=None,
                        screenshot: bool = False) -> AssertionResult:
     """Evaluate one assertion against the channels the caller managed to gather.
 
@@ -167,8 +170,39 @@ def evaluate_assertion(a: Assertion, *, texts=None, elements=None, url=None,
     elements = elements or []
     states = states or {}
 
+    if a.kind in (AssertionKind.TEXT, AssertionKind.ROLE, AssertionKind.COUNT, AssertionKind.URL,
+                  AssertionKind.ACTIVATION, AssertionKind.VALIDATION) and not a.target.strip():
+        return _res(a, Status.INCONCLUSIVE, evidence="Missing assertion target")
+    if a.kind == AssertionKind.HEADING:
+        title = next((e.get("label") for e in elements if e.get("role") == "heading"), None)
+        if not title or not a.target:
+            return _res(a, Status.INCONCLUSIVE, evidence="No screen heading available")
+        return _res(a, Status.PASS if title == a.target else Status.FAIL,
+                    actual=title, evidence=f"First heading is {title!r}")
+    if a.kind == AssertionKind.ACTIVATION:
+        # Event delegation obscures which button a handler serves. Only repeat
+        # the positive absence observation. Never infer a fix from a listener.
+        if inert and a.target in inert and sum(e.get("label") == a.target for e in elements) == 1:
+            return _res(a, Status.FAIL, evidence="Button still lacks a handler or default action")
+        return _res(a, Status.INCONCLUSIVE, evidence="Requires a behavioral check of the action")
+
+    if a.kind == AssertionKind.VALIDATION:
+        message = str(notice or "").strip()
+        if not message:
+            return _res(a, Status.INCONCLUSIVE, evidence="No validation response observed")
+        if message == a.target:
+            return _res(a, Status.FAIL, actual=message, evidence="Acceptance message returned")
+        if re.search(r"\b(invalid|required|must be|not valid)\b", message, re.I):
+            return _res(a, Status.PASS, actual=message, evidence="Explicit validation rejection")
+        return _res(a, Status.INCONCLUSIVE, actual=message, evidence="Unrecognized response")
+
     if a.kind == AssertionKind.TEXT:
-        present = bool(a.target) and a.target.lower() in "\n".join(texts).lower()
+        if a.op == AssertionOp.EQUALS:
+            present = any(a.target.casefold() == text.casefold() for text in texts)
+        elif a.op in (AssertionOp.ABSENT, AssertionOp.PRESENT, AssertionOp.CONTAINS):
+            present = a.target.lower() in "\n".join(texts).lower()
+        else:
+            return _res(a, Status.INCONCLUSIVE, evidence="Unsupported text comparison")
         want = a.op != AssertionOp.ABSENT
         return _res(a, Status.PASS if present == want else Status.FAIL,
                     actual="present" if present else "absent",
@@ -191,10 +225,14 @@ def evaluate_assertion(a: Assertion, *, texts=None, elements=None, url=None,
                              f"(op {a.op.value} {a.expected})")
 
     if a.kind == AssertionKind.URL:
-        if url is None:
+        if not url:
             return _res(a, Status.INCONCLUSIVE, evidence="URL not available on this surface")
+        if a.op not in (AssertionOp.EQUALS, AssertionOp.PRESENT, AssertionOp.ABSENT, AssertionOp.CONTAINS):
+            return _res(a, Status.INCONCLUSIVE, evidence="Unsupported URL comparison")
         ok = (url.lower() == a.target.lower()) if a.op == AssertionOp.EQUALS \
             else (a.target.lower() in url.lower())
+        if a.op == AssertionOp.ABSENT:
+            ok = not ok
         return _res(a, Status.PASS if ok else Status.FAIL, actual=url,
                     evidence=f"current URL {url!r}")
 
@@ -205,6 +243,8 @@ def evaluate_assertion(a: Assertion, *, texts=None, elements=None, url=None,
                         evidence=f"element {a.on!r} not found or its state is unavailable")
         key = "value" if a.kind == AssertionKind.VALUE else (a.target or "checked")
         actual = st.get(key)
+        if actual is None or a.expected is None:
+            return _res(a, Status.INCONCLUSIVE, evidence=f"No comparable {key} for {a.on!r}")
         ok = str(actual).lower() == str(a.expected).lower()
         return _res(a, Status.PASS if ok else Status.FAIL, actual=actual,
                     evidence=f"{a.on!r} {key}={actual!r}")

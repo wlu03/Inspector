@@ -189,14 +189,13 @@ class SurfaceAdapter(ABC):
         return {}
 
     def detect_elements(self, screenshot: bytes) -> list[Element] | None:
-        """Optional native element source (the accessibility tree).
+        """Read local DOM or accessibility elements, or return None if unavailable.
 
-        Return the elements directly — the SAME `Element[]` (bbox as 0..1 ratios,
-        Set-of-Mark id = list position) the OmniParser detector produces — or `None`
-        to fall back to the vision detector. Native surfaces (iOS/macOS) override this
-        with the a11y tree; web/Electron/Android keep `None` and ground via OmniParser.
-        Clicks still go through pixels (`Element.center_px`), so this is purely an
-        additive grounding source — the pure-computer-use action path is unchanged.
+        Return [] to suppress all targets, including any vision fallback, when
+        the foreground screen belongs to another app. Bounds are screenshot
+        ratios in 0..1 and the Set-of-Mark id is the list
+        position. The session owns any optional vision fallback. Clicks always use
+        the element center in the adapter's input coordinate system.
         """
         return None
 

@@ -4,7 +4,7 @@ import json
 import os
 
 from .driver import Decision
-from .findings import build_finding
+from .findings import build_finding, build_repro_spec
 from .models import Severity
 
 _SEVERITY = {s.value: s for s in Severity}
@@ -32,10 +32,12 @@ def _is_keyboard_key(e) -> bool:
     role = (e.role or "").lower()
     if "keyboard" in role or role == "key":
         return True
+    if e.source or role not in ("", "button", "icon"):
+        return False
     if label.lower() in _KEYBOARD_LABELS:
         return True
     # a single visible character is almost always a soft-keyboard key
-    return len(label) == 1 and not label.isspace()
+    return len(label) == 1 and label.isalpha()
 
 
 def _confine(elements: list) -> list:
@@ -43,7 +45,7 @@ def _confine(elements: list) -> list:
     out = []
     for e in elements:
         label = (e.label or "").lower()
-        if any(term in label for term in _CHROME_TERMS):
+        if not e.source and any(term in label for term in _CHROME_TERMS):
             continue
         if _is_keyboard_key(e):
             continue
@@ -65,6 +67,14 @@ def run_autopilot(session, driver, goal: str, max_steps: int | None = None) -> d
     history: list[dict] = []
     tried_noop: set[tuple] = set()   # (action, target, text) that already did nothing
     acted: set[int] = set()          # element ids already acted on
+    from .campaign import Campaign
+    from .driver import HeuristicDriver
+
+    suite = Campaign(session, goal, history, max_steps) if hasattr(session, "adapter") else None
+    if suite:
+        suite.scan()
+    explorer = getattr(driver, "fallback", driver)
+    backtracked = set()
     steps = 0
     stop_reason = "model_done"
 
@@ -77,7 +87,32 @@ def run_autopilot(session, driver, goal: str, max_steps: int | None = None) -> d
             stop_reason = "max_steps"
             break
 
-        decision = _safe_decide(driver, som, _confine(elements), goal, history, logs)
+        if suite and steps >= suite.functional_limit:
+            stop_reason = "functional_budget"
+            break
+        screen = suite.screen if suite else ""
+        if suite and isinstance(explorer, HeuristicDriver):
+            explorer.screen = screen
+            explorer.destinations.update(suite.screens)
+        candidates = suite.controls if suite else _confine(elements)
+        decision = _safe_decide(driver, som, candidates, goal, history, logs)
+        if decision.is_done and suite and isinstance(driver, HeuristicDriver) and candidates:
+            if screen not in backtracked and suite.edges:
+                backtracked.add(screen)
+                from .models import Surface
+                if suite.desktop:
+                    decision = Decision(action="back", reason="backtrack to explore siblings")
+                elif session.record.surface == Surface.ANDROID:
+                    decision = Decision(action="key", key="Back", reason="backtrack")
+                else:
+                    back = next((e for e in candidates if e.label.lower() == "back" or
+                                     (e.role == "button" and e.label in suite.screens
+                                      and e.bbox[1] < .16 and e.label != screen)), None)
+                    if back:
+                        decision = Decision(action="click", target_id=back.id, reason="backtrack")
+            elif not suite.desktop and not suite.edges and screen not in backtracked:
+                backtracked.add(screen)
+                decision = Decision(action="scroll", reason="discover more controls")
 
         if decision.bug:
             # locate the bug on-screen via the element the driver was acting on, so
@@ -91,17 +126,19 @@ def run_autopilot(session, driver, goal: str, max_steps: int | None = None) -> d
 
         # de-repetition: if the brain retries an action that already did nothing, force
         # a fresh un-acted interactive element so the run explores instead of fixating.
-        sig = (decision.action, decision.target_id, decision.text)
+        sig = (screen, decision.action, decision.target_id, decision.text, decision.key)
         if sig in tried_noop:
-            alt = _next_unvisited(_confine(elements), acted)
+            alt = _next_unvisited(candidates, acted)
             if alt is None:
                 stop_reason = "explored"
                 break
             decision = Decision(action="click", target_id=alt,
                                 reason="de-rep: prior action was a no-op; exploring a new element")
-            sig = (decision.action, decision.target_id, decision.text)
+            sig = (screen, decision.action, decision.target_id, decision.text, decision.key)
 
         label = _label_for(elements, decision.target_id)
+        target = next((e for e in elements if e.id == decision.target_id), None)
+        count = len(session.record.findings)
         try:
             som, changed, logs = session.act(
                 decision.action_type(), decision.target_id, decision.text, decision.key
@@ -110,6 +147,9 @@ def run_autopilot(session, driver, goal: str, max_steps: int | None = None) -> d
         except Exception as exc:  # a bad action shouldn't kill the whole run
             history.append(_step(steps, decision, label, changed=False, error=str(exc)))
             som, elements, logs = session.observe()  # re-sync after the failed step
+            if suite:
+                suite.scan()
+                suite.after("functional", decision.reason, screen, target, count, False, str(exc))
             steps += 1
             continue
 
@@ -120,12 +160,27 @@ def run_autopilot(session, driver, goal: str, max_steps: int | None = None) -> d
         # input-integrity oracle: after typing, read the field back — a mismatch means
         # the app mangled the value (e.g. typed "007", field holds "7"). Catches the
         # subtle logless input-edge bugs (the iOS a11y-state class).
-        if decision.action == "type" and decision.text and len(decision.text.strip()) >= 2:
+        if not suite and decision.action == "type" and decision.text and len(decision.text.strip()) >= 2:
             _check_input_integrity(session, decision)
         history.append(_step(steps, decision, label, changed=changed))
         steps += 1
+        if suite:
+            suite.scan(label or decision.action)
+            if suite.screen != screen:
+                acted.clear()
+            suite.after("functional", decision.reason or decision.action, screen, target,
+                        count, changed)
+            if decision.action == "type" and target:
+                suite.input_check(target, decision.text)
 
-    _run_dom_audit(session)  # deterministic evidence tier (web/electron; no-ops elsewhere)
+    if suite:
+        campaign = suite.finish()
+        steps = len(history)
+        stop_reason = (session.guard.exhausted() or
+                       ("max_steps" if max_steps is not None and steps >= max_steps else "completed"))
+    else:
+        campaign = {}
+        _run_dom_audit(session)
 
     # adversarially verify judgment findings: refute speculative ones before reporting.
     from .verify import confirmed_findings, verify_findings
@@ -133,6 +188,7 @@ def run_autopilot(session, driver, goal: str, max_steps: int | None = None) -> d
     findings = confirmed_findings(session)
     return {
         "goal": goal,
+        **campaign,
         "steps": steps,
         "stop_reason": stop_reason,
         "iterations": session.guard.iterations,
@@ -209,6 +265,7 @@ def _record_bug(
         screenshot_refs=[frame_ref] if frame_ref else [],
         bbox=bbox or [],
     )
+    finding.repro_spec = build_repro_spec(session)
     session.trace.save_finding(finding)
     session.record.findings.append(finding.id)
 
@@ -216,7 +273,7 @@ def _record_bug(
 def collect_findings(session) -> list[dict]:
     """Read every finding written this session (log-tap + autopilot judgment)."""
     out: list[dict] = []
-    fdir = session.trace.findings_dir
+    fdir = getattr(getattr(session, "trace", None), "findings_dir", "")
     if os.path.isdir(fdir):
         for name in sorted(os.listdir(fdir)):
             try:
@@ -249,6 +306,7 @@ def _check_input_integrity(session, decision) -> None:
         severity=Severity.MEDIUM,
         screenshot_refs=[_latest_frame(session)] if _latest_frame(session) else [],
     )
+    finding.repro_spec = build_repro_spec(session)
     session.trace.save_finding(finding)
     session.record.findings.append(finding.id)
 

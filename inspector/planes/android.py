@@ -9,7 +9,8 @@ from .linux import LinuxPlane
 
 # Even console ports (5554, 5556, …) handed out one-per-emulator so parallel instances
 # don't collide. adb claims port+1, hence the step of 2.
-_emu_port_seq = itertools.count(5554, 2)
+_EMU_PORTS = range(5554, 5683, 2)
+_emu_port_seq = itertools.cycle(_EMU_PORTS)
 
 # --- local Android Emulator (AVD) — the default, runs on THIS machine ---
 
@@ -71,6 +72,7 @@ class LocalEmulatorRuntime:
     def __init__(self, config, avd: str | None = None, port: int | None = None):
         self.config = config
         self.avd = avd or getattr(config, "android_avd", None)
+        self._fixed_port = port is not None
         # Even console ports, unique per instance (adb uses port+1), so multiple
         # emulators coexist in a parallel/multi-agent run instead of colliding on 5554.
         self.port = port if port is not None else next(_emu_port_seq)
@@ -84,6 +86,23 @@ class LocalEmulatorRuntime:
                 "no AVD found — create one: `sdkmanager 'system-images;android-34;google_apis;arm64-v8a'` "
                 "then `avdmanager create avd -n inspector -k '...'` (see runbook)"
             )
+        # A serial may already belong to Android Studio or a different MCP server.
+        # Never install an APK on that device just because its boot flag is set.
+        devices = subprocess.run(
+            [_sdk_bin("platform-tools", "adb"), "devices"],
+            capture_output=True, text=True, timeout=15, check=True,
+        ).stdout
+        occupied = {line.split()[0] for line in devices.splitlines() if line.strip()}
+        if self.serial in occupied:
+            if self._fixed_port:
+                raise RuntimeError(f"{self.serial} is already in use")
+            for _ in _EMU_PORTS:
+                self.port = next(_emu_port_seq)
+                self.serial = f"emulator-{self.port}"
+                if self.serial not in occupied:
+                    break
+            else:
+                raise RuntimeError("no free Android emulator ports")
         headless = os.environ.get("INSPECTOR_SHOW_EMULATOR") != "1"  # default: no window
         self._proc = subprocess.Popen(
             emulator_argv(_sdk_bin("emulator", "emulator"), avd, self.port, headless=headless),
@@ -93,13 +112,15 @@ class LocalEmulatorRuntime:
         return self.serial
 
     def stop(self) -> None:
-        adb = _sdk_bin("platform-tools", "adb")
-        try:
-            subprocess.run([adb, "-s", self.serial, "emu", "kill"], timeout=15)
-        except Exception:
-            pass
-        if self._proc and self._proc.poll() is None:
-            self._proc.terminate()
+        # Stop only our child, even after a failed boot or a reused adb serial.
+        proc, self._proc = self._proc, None
+        if proc and proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=15)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
 
     # --- helpers ---
     def _first_avd(self) -> str | None:
@@ -111,14 +132,15 @@ class LocalEmulatorRuntime:
 
     def _wait_boot(self, timeout: int = 180) -> None:
         adb = _sdk_bin("platform-tools", "adb")
-        subprocess.run([adb, "-s", self.serial, "wait-for-device"], timeout=timeout)
-        deadline = time.time() + timeout
-        while time.time() < deadline:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if self._proc is None or self._proc.poll() is not None:
+                raise RuntimeError(f"{self.serial} exited during startup. Check the AVD and SDK.")
             r = subprocess.run(
                 [adb, "-s", self.serial, "shell", "getprop", "sys.boot_completed"],
-                capture_output=True, text=True,
+                capture_output=True, text=True, timeout=15,
             )
-            if r.stdout.strip() == "1":
+            if r.stdout.strip() == "1" and self._proc.poll() is None:
                 return
             time.sleep(2)
         raise TimeoutError("emulator did not finish booting")

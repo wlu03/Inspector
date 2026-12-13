@@ -79,6 +79,7 @@ def session_summary(trace_root: str, sid: str) -> dict | None:
         by_status[st] = by_status.get(st, 0) + 1
 
     frames_dir = os.path.join(sdir, "frames")
+    campaign = _read_json(os.path.join(sdir, "campaign.json")) or {}
     n_frames = len(os.listdir(frames_dir)) if os.path.isdir(frames_dir) else 0
     has_replay = os.path.exists(os.path.join(sdir, "index.html"))
     has_video = os.path.exists(os.path.join(sdir, "replay.mp4")) or os.path.exists(
@@ -101,6 +102,7 @@ def session_summary(trace_root: str, sid: str) -> dict | None:
         "by_status": by_status,
         "n_actions": _count_lines(os.path.join(sdir, "actions.jsonl")),
         "n_frames": n_frames,
+        "screens": len(campaign.get("coverage", {}).get("screens", [])),
         "has_replay": has_replay,
         "has_video": has_video,
         "replay_path": f"{sess.get('id', sid)}/index.html" if has_replay else None,
@@ -427,6 +429,7 @@ def load_session_detail(trace_root: str, sid: str) -> dict:
     frames = sorted(os.listdir(frames_dir)) if os.path.isdir(frames_dir) else []
     return {
         "session": sess,
+        "campaign": _read_json(os.path.join(sdir, "campaign.json")),
         "run": _read_json(os.path.join(sdir, "run.json")),
         "plan": _read_json(os.path.join(sdir, "plan.json")),
         "findings": findings,

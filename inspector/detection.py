@@ -7,7 +7,7 @@ from .models import Confidence, Finding, Severity
 # Deterministic crash/error markers (high confidence). The visual/judgment
 # detectors (pixel-diff, layout) are added later — see docs/05 + docs/11 Part M.
 _MARKERS = [
-    (re.compile(r"\bFATAL\b|AndroidRuntime|\bANR\b"), Severity.CRITICAL),
+    (re.compile(r"\bFATAL\b|\bANR\b|Fatal error:|Terminating app due to uncaught exception"), Severity.CRITICAL),
     (re.compile(r"\b(uncaught|unhandled)\b.*(exception|rejection)", re.I), Severity.HIGH),
     (re.compile(
         r"\bTypeError\b|\bReferenceError\b|\bSyntaxError\b|\bRangeError\b"
@@ -40,6 +40,7 @@ _LOCATION = re.compile(
 
 # Lines that are pure stack frames / noise (no value as a standalone finding).
 _NOISE = re.compile(r"^\s*at\s", re.I)
+_ANDROID_RUNTIME = re.compile(r"\b[EF][ /]AndroidRuntime\s*:\s*(.*)")
 
 
 def extract_location(text: str) -> str | None:
@@ -65,15 +66,33 @@ def scan_logs(lines: list[str], session_id: str = "", trace_id: str = "") -> lis
     and skip pure stack-frame lines (so the finding is the error, not each frame).
     """
     findings: list[Finding] = []
+    skip_until = 0
     for i, raw in enumerate(lines):
+        if i < skip_until:
+            continue
         line = raw.strip()
         if not line or _NOISE.match(line):
             continue
+        # Threadtime warning/info lines may contain tokens such as PREDICTION_ERROR.
+        if re.match(r"^\d\d-\d\d\s+[\d:.]+\s+\d+\s+\d+\s+[VDIW]\s+", line):
+            continue
+        evidence = [line]
+        # logcat prefixes every frame, including "at ...", with AndroidRuntime.
+        # Keep one crash and its stack together, excluding ordinary VM startup logs.
+        runtime = _ANDROID_RUNTIME.search(line)
+        if runtime and runtime[1].startswith("FATAL EXCEPTION"):
+            for j in range(i + 1, len(lines)):
+                frame = _ANDROID_RUNTIME.search(lines[j])
+                if not frame or frame[1].startswith("FATAL EXCEPTION"):
+                    break
+                evidence.append(lines[j].strip())
+                skip_until = j + 1
+            line = runtime[1]
         for pattern, severity in _MARKERS:
             if pattern.search(line):
                 location = extract_location(line)
                 if not location:  # look ahead a few stack frames for the source
-                    for nxt in lines[i + 1 : i + 6]:
+                    for nxt in evidence[1:] or lines[i + 1 : i + 6]:
                         location = extract_location(nxt)
                         if location:
                             break
@@ -85,7 +104,7 @@ def scan_logs(lines: list[str], session_id: str = "", trace_id: str = "") -> lis
                         severity=severity,
                         confidence=_CONFIDENCE.get(severity, Confidence.MEDIUM),
                         actual=line,
-                        logs=[line],
+                        logs=evidence,
                         suspected_area=location or "(from log tap)",
                     )
                 )

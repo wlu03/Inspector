@@ -19,8 +19,8 @@ def _expo_repo(tmp_path):
 
 
 def test_expo_web_surface_routes_to_web_preview(tmp_path):
-    # surface="web" → fast web preview
-    adapter = get_adapter(Surface.WEB, Config(), repo_path=_expo_repo(tmp_path))
+    cfg = Config(execution="vm", e2b_api_key="test")
+    adapter = get_adapter(Surface.WEB, cfg, repo_path=_expo_repo(tmp_path))
     assert isinstance(adapter, ExpoWebAdapter)
     assert adapter.surface == Surface.WEB
 

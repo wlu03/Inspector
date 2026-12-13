@@ -133,10 +133,10 @@ class LocalElectronAdapter(SurfaceAdapter):
             pass
 
     def _refresh_viewport(self) -> None:
-        v = self.cdp.evaluate("JSON.stringify([window.innerWidth, window.innerHeight])")
         try:
+            v = self.cdp.evaluate("JSON.stringify([window.innerWidth, window.innerHeight])")
             w, h = json.loads(v)
-            if w and h:
+            if int(w) > 0 and int(h) > 0:
                 self._viewport = (int(w), int(h))
         except Exception:
             pass
@@ -154,6 +154,12 @@ class LocalElectronAdapter(SurfaceAdapter):
 
             from PIL import Image
             img = Image.open(io.BytesIO(raw))
+            # Browser chrome can resize the viewport after launch. A change in
+            # aspect ratio cannot be explained by Retina scaling. Re-measure
+            # before resizing, or the marks drift farther down the screen.
+            w, h = self._viewport
+            if img.width * h != img.height * w:
+                self._refresh_viewport()
             if img.size != self._viewport:
                 buf = io.BytesIO()
                 img.resize(self._viewport, Image.LANCZOS).save(buf, format="PNG")
@@ -182,6 +188,13 @@ class LocalElectronAdapter(SurfaceAdapter):
                 self.cdp.click(action.x, action.y)  # focus the field first
             self.cdp.type_text(action.text or "")
         elif t == ActionType.KEY:
+            if action.x is not None and action.y is not None:
+                ok = self.cdp.evaluate(
+                    f"(() => {{const e=document.elementFromPoint({int(action.x)}, {int(action.y)});"
+                    "if(!e) return false; e.focus(); return document.activeElement===e;})()"
+                )
+                if not ok:
+                    raise RuntimeError("Could not focus the key target")
             self.cdp.key(action.key or "")
         elif t == ActionType.SCROLL:
             w, h = self._viewport

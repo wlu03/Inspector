@@ -2,12 +2,8 @@
   "mcpServers": {
     "inspector": {
       "type": "stdio",
-      "command": "python",
-      "args": ["-m", "inspector.server"],
-      "env": {
-        "E2B_API_KEY": "${E2B_API_KEY}",
-        "REPLICATE_API_TOKEN": "${REPLICATE_API_TOKEN}"
-      },
+      "command": "inspector-mcp",
+      "args": ["serve"],
       "timeout": 600000
     }
   }

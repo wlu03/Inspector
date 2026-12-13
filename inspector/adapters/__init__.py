@@ -29,19 +29,6 @@ def _guard_local_exec(config: Config) -> None:
 
 
 def get_adapter(surface: Surface, config: Config, repo_path: str | None = None) -> SurfaceAdapter:
-    # Framework override: Expo/RN can't boot natively in the Linux plane, so run it
-    # as a web preview (ExpoWebAdapter) — same workflow, real running app.
-    # Expo/RN picks its plane by the REQUESTED surface: WEB → fast web preview
-    # (ExpoWebAdapter); ANDROID/IOS → the native device path (Android emulator / iOS
-    # simulator) via the normal registry. So `surface="android"` reaches AndroidAdapter.
-    if repo_path and surface == Surface.WEB:
-        try:
-            from ..launch.detect import detect_project
-            if detect_project(repo_path).framework == "expo":
-                from .expo import ExpoWebAdapter
-                return ExpoWebAdapter(config)
-        except Exception:
-            pass
     # Local execution: drive Electron on the host via CDP (no VM, no xdotool).
     if config.execution == "local" and surface == Surface.ELECTRON:
         _guard_local_exec(config)
@@ -71,6 +58,16 @@ def get_adapter(surface: Surface, config: Config, repo_path: str | None = None) 
             "not set. Set it, or run the app on this machine instead with "
             "INSPECTOR_EXECUTION=local."
         )
+    # Only sandboxed Expo previews need the E2B-specific dependency setup.
+    if repo_path and surface == Surface.WEB:
+        from ..launch.detect import detect_project
+        try:
+            project = detect_project(repo_path)
+        except (OSError, ValueError):
+            project = None
+        if project and project.framework == "expo":
+            from .expo import ExpoWebAdapter
+            return ExpoWebAdapter(config)
     return REGISTRY[surface](config)
 
 

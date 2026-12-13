@@ -1,10 +1,4 @@
-"""Close the loop: after a fix lands, re-run a finding's repro against the new build
-and report whether the bug is gone.
-
-The recorded actions (actions.jsonl) ARE a deterministic re-run script — replay them
-by coordinate on a freshly-launched session, then check whether the finding's signature
-reappears. If it's gone, mark the finding fixed in the trace.
-"""
+"""Replay a reproduction and require evidence before signing off a fix."""
 from __future__ import annotations
 
 import json
@@ -13,9 +7,10 @@ import re
 from dataclasses import dataclass
 
 from .autopilot import collect_findings
+from .models import ActionType
 
 
-def load_actions(session_dir: str) -> list[dict]:
+def load_actions(session_dir: str, *, strict=False) -> list[dict]:
     """Recorded actions from a prior session's actions.jsonl (the re-run script)."""
     path = os.path.join(session_dir, "actions.jsonl")
     out: list[dict] = []
@@ -25,13 +20,15 @@ def load_actions(session_dir: str) -> list[dict]:
                 line = line.strip()
                 if line:
                     try:
-                        out.append(json.loads(line))
-                    except Exception:
-                        continue
+                        item = json.loads(line)
+                        out.append(item if isinstance(item, dict) else {"type": "invalid"})
+                    except ValueError:
+                        if strict:
+                            out.append({"type": "invalid"})
     return out
 
 
-def replay_actions(session, actions: list[dict]) -> int:
+def replay_actions(session, actions: list[dict], *, strict=False) -> int:
     """Re-drive recorded actions by coordinate against a fresh session. Returns the
     number of actions replayed (skips ones with no usable coordinate).
 
@@ -40,15 +37,18 @@ def replay_actions(session, actions: list[dict]) -> int:
     into a click and every scroll into a downward one, so the re-run script drifted from
     the run it was supposed to be a copy of.
     """
-    from .models import ActionType
     n = 0
     for a in actions:
         try:
-            t = ActionType(a.get("type", "wait"))
+            t = ActionType(a.get("type"))
         except ValueError:
+            if strict:
+                break
             continue
         coords = a.get("coords")
         if t in (ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.DRAG) and not coords:
+            if strict:
+                break
             continue  # can't replay a click with no recorded coordinate
         try:
             session.act(
@@ -58,12 +58,16 @@ def replay_actions(session, actions: list[dict]) -> int:
             )
             n += 1
         except Exception:
+            if strict:
+                break
             continue
     return n
 
 
 def _norm_summary(s: str) -> str:
-    return re.sub(r"\d+", "#", s or "").strip()[:120]
+    # The unified iOS log prefixes every crash with a fresh PID and hex thread ID.
+    s = re.sub(r"^\d{4}-\d\d-\d\d\s+[\d:.]+\s+\w+\s+[^[]+\[\d+:[\da-fA-F]+\]\s*", "", s or "")
+    return re.sub(r"\d+", "#", s).strip()[:120]
 
 
 def signature_present(findings: list[dict], target_summary: str) -> bool:
@@ -73,68 +77,47 @@ def signature_present(findings: list[dict], target_summary: str) -> bool:
 
 
 def verify_fix(config, repo_path: str, prior_session_dir: str, target_summary: str,
-               surface=None) -> dict:
-    """Launch the (post-fix) app, replay the prior repro, and report fixed/still-present."""
+               surface=None, dev_command=None) -> dict:
+    """Legacy traces can confirm a recurrence but carry no behavioral assertion."""
+    actions = load_actions(prior_session_dir, strict=True)
+    if not actions or any(a.get("result") == "error" or not isinstance(a.get("type"), str)
+                          or a["type"] not in {t.value for t in ActionType} for a in actions):
+        return {"status": "inconclusive", "actions_replayed": 0,
+                "detail": "Missing, failed or malformed reproduction steps"}
     from .session import SessionManager
     mgr = SessionManager(config)
     session = mgr.create(repo_path, surface, goal=f"re-verify: {target_summary[:60]}")
     sid = session.record.id
     try:
-        if not session.launch():
-            return {"status": "error", "detail": "app did not become ready", "session_id": sid}
-        replayed = replay_actions(session, load_actions(prior_session_dir))
+        if not (session.launch(dev_command) if dev_command else session.launch()):
+            return {"status": "not_run", "detail": "app did not become ready", "session_id": sid}
+        replayed = replay_actions(session, actions, strict=True)
         new = collect_findings(session)
         present = signature_present(new, target_summary)
         return {
-            "status": "still_present" if present else "fixed",
+            "status": "still_present" if present and replayed == len(actions) else "inconclusive",
+            "actions_total": len(actions), "detail": "Legacy replay has no behavioral oracle",
             "reproduced": present,
             "actions_replayed": replayed,
             "new_findings": len(new),
             "session_id": sid,
         }
+    except Exception as exc:
+        return {"status": "not_run", "detail": str(exc)[:200], "session_id": sid}
     finally:
         mgr.stop(sid)
-
-
-def mark_fixed(session_dir: str, target_summary: str, fixed: bool) -> int:
-    """Stamp matching findings in a trace's findings/ as fixed|still-open. Returns count."""
-    fdir = os.path.join(session_dir, "findings")
-    if not os.path.isdir(fdir):
-        return 0
-    target = _norm_summary(target_summary)
-    n = 0
-    for name in os.listdir(fdir):
-        if not name.endswith(".json"):
-            continue
-        path = os.path.join(fdir, name)
-        try:
-            with open(path) as f:
-                d = json.load(f)
-        except Exception:
-            continue
-        if _norm_summary(d.get("summary", "")) == target:
-            d["status"] = "fixed" if fixed else "open"
-            with open(path, "w") as f:
-                json.dump(d, f, indent=2)
-            n += 1
-    return n
 
 
 _POINT = re.compile(r"^\((\d+),\s*(\d+)\)$")
 
 
 def _find_by_label(elements, locator: str):
-    """Re-find an element by its semantic label (exact, then contains). None if absent."""
+    """Re-find an element by its semantic label (unique exact match). None if absent."""
     if not locator:
         return None
     t = locator.strip().lower()
-    for e in elements:
-        if (e.label or "").strip().lower() == t:
-            return e
-    for e in elements:
-        if t and t in (e.label or "").lower():
-            return e
-    return None
+    exact = [e for e in elements if (e.label or "").strip().lower() == t]
+    return exact[0] if len(exact) == 1 else None
 
 
 def _endpoint(session, locator: str) -> tuple[int | None, list[int] | None]:
@@ -245,7 +228,7 @@ def _arrived(current: str, route: str) -> bool:
     there would judge a screen the finding was never about.
     """
     if not current:
-        return True  # the surface cannot tell us; trust the navigation's own verdict
+        return False
     here, there = _base(current), _base(route)
     if here == there or _norm_url(current) == _norm_url(route):
         return True
@@ -266,7 +249,6 @@ def reach_route(session, spec) -> str:
     it happens to be, because a confident verdict from the wrong screen is worse than no
     verdict at all — it closes a bug that is still there.
     """
-    from .models import ActionType
 
     pre = _preconditions(spec)
     want_surface = (getattr(spec, "surface", "") or "").strip() or pre.get("surface", "")
@@ -278,7 +260,13 @@ def reach_route(session, spec) -> str:
     route = (getattr(spec, "route", "") or "").strip() or pre.get("route", "")
     if not route:
         return ""  # nothing was captured — replay from wherever the app boots, as before
-    target = _route_step(_current_url(session), route)
+    current = _current_url(session)
+    # Inspector serves static sites on an ephemeral loopback port each launch.
+    from urllib.parse import urlsplit
+    old, live = urlsplit(route), urlsplit(current)
+    if old.hostname in ("localhost", "127.0.0.1", "::1") and live.hostname == old.hostname:
+        route = old._replace(netloc=live.netloc).geturl()
+    target = _route_step(current, route)
     if not target:
         return ""  # the app already boots on that screen
     try:
@@ -303,7 +291,6 @@ def replay_spec(session, spec) -> ReplayOutcome:
     would then be judged on a screen the scenario never reached — the exact shape of a
     bug being closed while it is still there.
     """
-    from .models import ActionType
 
     steps = list(getattr(spec, "steps", []) or [])
     unreachable = reach_route(session, spec)
@@ -314,14 +301,22 @@ def replay_spec(session, spec) -> ReplayOutcome:
     valid = {t.value for t in ActionType}
     done = 0
     for step in steps:
-        at = ActionType(step.action) if step.action in valid else ActionType.WAIT
+        if step.action not in valid or not step.has_parameters():
+            break
+        at = ActionType(step.action)
         try:
-            if at in pointer:
+            if at in pointer or (at in (ActionType.TYPE, ActionType.KEY) and (step.locator or step.selector)):
                 session.observe()
                 tid, pt = _endpoint(session, step.locator)
+                if step.selector:
+                    matches = [e for e in session.last_elements
+                               if e.selector == step.selector and e.interactivity]
+                    if len(matches) != 1:
+                        break
+                    tid, pt = matches[0].id, None
                 if tid is None and pt is None:
                     break  # scenario diverged -> not fully reached
-                session.act(at, target_id=tid, coords=pt)
+                session.act(at, target_id=tid, coords=pt, text=step.text, key=step.key)
             elif at == ActionType.DRAG:
                 session.observe()
                 tid, pt = _endpoint(session, step.locator)
@@ -330,7 +325,7 @@ def replay_spec(session, spec) -> ReplayOutcome:
                     break  # either end of the gesture is gone -> the drag is not this drag
                 session.act(at, target_id=tid, coords=pt, to_id=to_id, to_coords=to_pt)
             elif at == ActionType.SCROLL:
-                session.act(at, direction=step.direction or "down")
+                session.act(at, direction=step.direction or "down", amount=step.amount)
             elif at == ActionType.TYPE:
                 session.act(at, text=step.text)
             elif at == ActionType.KEY:
@@ -339,7 +334,7 @@ def replay_spec(session, spec) -> ReplayOutcome:
                 if not step.url:
                     break  # a navigate with nowhere to go can't be replayed
                 session.act(at, url=step.url)
-            elif at in (ActionType.BACK, ActionType.FORWARD, ActionType.RELOAD):
+            elif at in (ActionType.BACK, ActionType.FORWARD, ActionType.RELOAD, ActionType.WAIT):
                 session.act(at)
             done += 1
         except Exception:
@@ -347,58 +342,69 @@ def replay_spec(session, spec) -> ReplayOutcome:
     return ReplayOutcome(done, len(steps))
 
 
-def _eval_oracle(session, oracle) -> str | None:
-    """Evaluate a ReproSpec oracle (the CORRECT behavior). pass -> fixed, fail ->
-    still_present, inconclusive -> not_run. None when there is no oracle."""
-    if not oracle:
-        return None
+def _judge(session, oracle, target_summary: str) -> dict:
     from .assertions import evaluate_assertions, summarize
-    labels = {a.on for a in oracle if getattr(a, "on", "")}
-    results = evaluate_assertions(oracle, **session.observation_context(labels))
-    overall = summarize(results)["overall"]
-    return {"pass": "fixed", "fail": "still_present"}.get(overall, "not_run")
+    checks = {}
+    if oracle:
+        labels = {a.on for a in oracle if a.on}
+        prior = getattr(session, "last_network", None)
+        if all(a.kind.value == "validation" for a in oracle):
+            from .probes import snapshot
+            context = {"notice": snapshot(session).get("notices")}
+        else:
+            context = session.observation_context(labels)
+        if any(a.kind.value == "activation" for a in oracle):
+            cdp = getattr(session.adapter, "cdp", None)
+            if cdp and hasattr(cdp, "inert_buttons"):
+                context["inert"] = cdp.inert_buttons()
+        if isinstance(context.get("network"), list) and prior:
+            context["network"] = prior + context["network"]
+        if any(a.kind.value in ("text", "role", "count") and
+               (not a.target.strip() or not (context.get("texts") or context.get("elements")))
+               for a in oracle):
+            return dict(checks, status="inconclusive", detail="No usable UI evidence")
+        results = evaluate_assertions(oracle, **context)
+        checks = {"oracle": True, "assertions": [r.model_dump(mode="json") for r in results]}
+        overall = summarize(results)["overall"]
+        if overall == "fail":
+            return dict(checks, status="still_present")
+        if overall != "pass" or not results:
+            return dict(checks, status="inconclusive", detail="Required evidence unavailable")
+    new = collect_findings(session)
+    if signature_present(new, target_summary):
+        return dict(checks, status="still_present", reproduced=True)
+    if not oracle:
+        return {"status": "inconclusive", "reproduced": False,
+                "detail": "No behavioral assertions were recorded"}
+    return dict(checks, status="verified")
 
 
-def verify_fix_spec(config, repo_path: str, spec, target_summary: str, surface=None) -> dict:
-    """Re-verify using the finding's ReproSpec: launch the current build, go to the route
-    the bug was found on, replay the scenario by semantic locator, and judge by the
-    explicit oracle (falling back to signature absence).
-
-    Reports not_run when the scenario can't be reproduced — separately for a scenario
-    that could not be REACHED (the route is gone, or this surface cannot navigate) and
-    one that diverged part-way, because those point at different work: the first at the
-    replay, the second at the app.
-    """
+def verify_fix_spec(config, repo_path: str, spec, target_summary: str, surface=None,
+                    dev_command=None) -> dict:
+    """Only a complete reproduction and a passing oracle can verify a fix."""
     from .session import SessionManager
 
+    if not spec.steps:
+        return {"status": "inconclusive", "steps_replayed": 0, "steps_total": 0,
+                "detail": "No reproduction steps were recorded"}
     mgr = SessionManager(config)
     session = mgr.create(repo_path, surface, goal=f"re-verify: {target_summary[:60]}")
-    sid = session.record.id
-    route = (getattr(spec, "route", "") or "")
+    result = {"session_id": session.record.id, "route": spec.route, "steps_replayed": 0,
+              "steps_total": len(spec.steps)}
     try:
-        if not session.launch():
-            return {"status": "not_run", "detail": "app did not become ready",
-                    "session_id": sid}
+        if not (session.launch(dev_command) if dev_command else session.launch()):
+            return dict(result, status="not_run", detail="App did not become ready")
         outcome = replay_spec(session, spec)
-        done, total = outcome.completed, outcome.total
+        result["steps_replayed"] = outcome.completed
         if not outcome.reached:
-            return {"status": "not_run",
-                    "detail": f"could not reach the scenario: {outcome.unreachable}",
-                    "route": route, "steps_replayed": 0, "steps_total": total,
-                    "session_id": sid}
-        if total and done < total:
-            return {"status": "not_run",
-                    "detail": f"scenario diverged at step {done + 1}/{total}",
-                    "route": route, "steps_replayed": done, "steps_total": total,
-                    "session_id": sid}
-        oracle_status = _eval_oracle(session, getattr(spec, "oracle", None))
-        if oracle_status is not None:
-            return {"status": oracle_status, "oracle": True, "route": route,
-                    "steps_replayed": done, "steps_total": total, "session_id": sid}
-        new = collect_findings(session)
-        present = signature_present(new, target_summary)
-        return {"status": "still_present" if present else "fixed", "reproduced": present,
-                "route": route, "steps_replayed": done, "steps_total": total,
-                "new_findings": len(new), "session_id": sid}
+            return dict(result, status="not_run",
+                        detail=f"could not reach the scenario: {outcome.unreachable}")
+        if not outcome.complete:
+            return dict(result, status="inconclusive",
+                        detail=f"Replay diverged at step {outcome.completed + 1}")
+        return {**result, **_judge(session, spec.oracle, target_summary)}
+    except Exception as exc:
+        return dict(result, status="inconclusive" if result["steps_replayed"] else "not_run",
+                    detail=str(exc)[:200])
     finally:
-        mgr.stop(sid)
+        mgr.stop(session.record.id)

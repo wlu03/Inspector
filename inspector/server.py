@@ -52,8 +52,8 @@ INSTRUCTIONS = (
     "dashboard link).\n\n"
     "Fix loop: edit the code, mark the finding with update_finding_status(session_id, "
     "finding_id, 'fixed'), then verify_fix(session_id, finding_id) — it relaunches the "
-    "app, replays the finding's repro and re-evaluates its oracle (fixed | still_present "
-    "| not_run). Mark it 'verified' once that comes back fixed.\n\n"
+    "app, replays the finding's repro and re-evaluates its oracle (verified | still_present "
+    "| inconclusive | not_run). Only verified signs off the fix.\n\n"
     "Starting conditions: capture_state(session_id[, name]) saves a logged-in session "
     "(cookies + web storage) to disk and seed_state(session_id, name=...) replays it on "
     "a later run, so an app behind auth is tested instead of its login form; "
@@ -63,13 +63,13 @@ INSTRUCTIONS = (
     "the app's repo, so run_plan(repo_path, plan_id) re-walks that exact suite on a later "
     "build (list_plans / get_plan to find it) and every scenario keeps its per-run "
     "history — which is what makes a regression visible instead of just a fresh opinion.\n\n"
-    "The default `core` profile exposes 16 tools; INSPECTOR_PROFILE=full adds the other "
-    "16: fix_finding / bug_ledger, the dashboard (open_dashboard / build_dashboard), "
-    "cross-run history (list_runs / get_run), test plans (set_plan / update_scenario / "
-    "test_report / list_plans / get_plan / run_plan), test_app_parallel / test_feature, "
+    "The default `core` profile exposes 23 tools; INSPECTOR_PROFILE=full adds the other "
+    "10: fix_finding / bug_ledger, the dashboard (open_dashboard / build_dashboard), "
+    "cross-run history (list_runs / get_run), test_app_parallel / test_feature, "
     "and Devin auto-fix (fix_with_devin / devin_status). The inspector://sessions "
     "resources are always available.\n\n"
-    "Setup: only REPLICATE_API_TOKEN (the detector) is required; E2B is optional. Host "
+    "Local DOM and accessibility detection need no API key. On pixel-only screens, use "
+    "coordinates or configure an optional vision fallback. Host "
     "execution is refused over the HTTP transport without INSPECTOR_ALLOW_UNSAFE_LOCAL."
 )
 mcp = FastMCP("Inspector", instructions=INSTRUCTIONS)
@@ -95,15 +95,15 @@ EXTERNAL = ToolAnnotations(readOnlyHint=False, destructiveHint=False, openWorldH
 # real application is behind a login and has a phone layout, so without them the default
 # profile can only test the logged-out desktop shell of the app it was pointed at.
 CORE_TOOLS = frozenset({
-    "launch_app", "launch_status", "observe", "act", "check", "audit_dom",
+    "set_plan", "update_scenario", "test_report", "list_plans", "get_plan", "run_plan",
+    "export_regression", "launch_app", "launch_status", "observe", "act", "check", "audit_dom",
     "report_issue", "get_findings", "stop", "test_app", "check_assertions",
     "update_finding_status", "verify_fix", "set_viewport", "capture_state", "seed_state",
 })
 ADVANCED_TOOLS = frozenset({
     "open_dashboard", "build_dashboard", "list_runs", "get_run", "fix_finding",
     "bug_ledger", "fix_with_devin", "devin_status", "test_app_parallel",
-    "test_feature", "set_plan", "update_scenario", "test_report",
-    "list_plans", "get_plan", "run_plan",
+    "test_feature",
 })
 
 def _apply_profile() -> None:
@@ -428,6 +428,12 @@ class TestAppResult(TypedDict, total=False):
     error: str
     findings: list[dict]
     findings_total: int
+    rounds: list[dict]
+    coverage: dict
+    history: list[dict]
+    steps: int
+    stop_reason: str
+    replay: str
     dashboard_url: str
     view: str
 
@@ -442,11 +448,11 @@ async def launch_app(
     alias: str | None = None,
     ctx: Context = None,
 ) -> SessionResult:
-    """Boot the app in a sandbox and (by default) wait until it's interactive.
+    """Launch the app and, by default, wait until it's interactive.
 
     Detects the framework/dev command and launches it on the right surface.
-    Returns the session_id used by the other tools. On failure the sandbox is torn
-    down so nothing is leaked. Pass `alias` to give the run a human name (e.g.
+    Local execution runs the app and its dev command with your user privileges.
+    Returns the session_id used by the other tools. Pass `alias` to name the run (e.g.
     "checkout-flow") usable in place of the session_id in later tools.
 
     Cold boot can take 30-120s (deps + browser + dev server); progress is streamed.
@@ -471,7 +477,7 @@ async def launch_app(
             "note": "launching in background — poll launch_status(session_id) until ready",
         }
 
-    await _say(ctx, "Booting sandbox — cold boot can take 30–120s (deps + browser + dev server)…", 5)
+    await _say(ctx, "Launching app — cold boot can take 30–120s…", 5)
     try:
         ready = await _run_with_heartbeat(ctx, "Launching", lambda: session.launch(dev_command))
     except BaseException as exc:
@@ -673,8 +679,8 @@ def check_assertions(session_id: str, assertions: list[Assertion]) -> Assertions
     """Evaluate typed assertions against the live app: each pass | fail | inconclusive.
 
     Unlike `check` (a runtime-error gate), this actually evaluates expectations. Each
-    assertion has {kind, target, op, expected, on}: kind in text | role | value | count
-    | url | state | network | screenshot; op in present | absent | equals | contains |
+    assertion has {kind, target, op, expected, on}: kind in text | role | value | count | heading | activation
+    | url | state | network | validation | screenshot; op in present | absent | equals | contains |
     gte | lte. A channel that isn't available (a screenshot baseline, a missing element,
     no URL or no network tap on this surface) returns `inconclusive` with a reason, never
     a false pass. Returns per-assertion results with evidence plus an `overall` verdict.
@@ -687,8 +693,7 @@ def check_assertions(session_id: str, assertions: list[Assertion]) -> Assertions
     "expected": "5xx", "op": "absent"}`.
 
     The set is remembered on the session: any finding filed afterwards inherits it as
-    its re-verification oracle, so a bug caught here is later re-checked by this exact
-    condition rather than by "a similar summary did not reappear".
+    its re-verification oracle until the next action. A new action clears it.
     """
     session = MANAGER.get(session_id)
     ctx = _assertion_context(session, assertions)
@@ -725,8 +730,8 @@ def report_issue(
     after the fix. Same shape as `check_assertions` (kind / target / op / expected / on).
 
     It is stored on the finding's ReproSpec, and `verify_fix` replays the repro on the
-    new build and re-evaluates it: oracle passes -> fixed, fails -> still_present,
-    inconclusive -> not_run. Omit it and the finding inherits the last `check_assertions`
+    new build and re-evaluates it: oracle passes -> verified, fails -> still_present,
+    missing evidence -> inconclusive. Omit it and the finding inherits the last `check_assertions`
     set from this session; with neither, re-verification degrades to weak summary
     matching — so pass an oracle whenever you can state one.
     """
@@ -1054,11 +1059,12 @@ async def verify_fix(session_id: str, finding_id: str, ctx: Context = None) -> d
 
     Faster + more targeted than a full test_app re-run: it re-launches the app, replays
     the finding's repro (its ReproSpec by semantic locator, else coordinates), and reports whether the signature
-    reappears (still_present) or is gone (fixed) — then stamps the finding accordingly.
+    reappears (still_present). Only a complete run with a passing assertion can be
+    verified. Missing evidence is inconclusive. Unreachable prerequisites are not_run.
     Use after editing the code (or after fix_with_devin) to confirm the fix worked.
     """
     from .dashboard.aggregate import load_session_detail
-    from .reverify import mark_fixed
+    from .dashboard.aggregate import update_finding_status
     from .reverify import verify_fix as _verify_fix
 
     detail = load_session_detail(CONFIG.trace_root, session_id)
@@ -1076,36 +1082,60 @@ async def verify_fix(session_id: str, finding_id: str, ctx: Context = None) -> d
 
     spec = None
     rs = finding.get("repro_spec")
-    if rs:
+    if rs is not None:
         from .models import ReproSpec
         try:
             spec = ReproSpec.model_validate(rs)
         except Exception:
-            spec = None
+            return {"status": "inconclusive", "detail": "Invalid reproduction spec",
+                    "finding_id": finding_id}
 
-    if spec and spec.steps:
+    if spec is not None:
         from .reverify import verify_fix_spec
         res = await _run_with_heartbeat(
             ctx, "re-verifying (repro spec)",
-            lambda: verify_fix_spec(CONFIG, repo, spec, summary, surface),
+            lambda: verify_fix_spec(CONFIG, repo, spec, summary, surface, sess.get("dev_command")),
         )
     else:
         res = await _run_with_heartbeat(
             ctx, "re-verifying fix",
-            lambda: _verify_fix(CONFIG, repo, prior_dir, summary, surface),
+            lambda: _verify_fix(CONFIG, repo, prior_dir, summary, surface, sess.get("dev_command")),
         )
-    if res.get("status") in ("fixed", "still_present"):
-        mark_fixed(prior_dir, summary, fixed=res["status"] == "fixed")
+    if res.get("status") in ("verified", "still_present"):
+        update_finding_status(CONFIG.trace_root, session_id, finding_id,
+                              "verified" if res["status"] == "verified" else "open")
     res["finding_id"] = finding_id
     return res
+
+
+@mcp.tool(annotations=READ_ONLY)
+def export_regression(session_id: str, finding_id: str, app_id: str = "") -> dict:
+    """Return a standalone Playwright test or Maestro YAML flow for a recorded finding.
+
+    For native apps pass app_id (bundle ID or package name). Inspect the returned
+    content for sensitive test data before committing it. Unsupported steps and
+    assertions return an error. A trace without an oracle produces a smoke test.
+    """
+    from .dashboard.aggregate import load_session_detail
+    from .models import ReproSpec
+    from .regression import export
+
+    data = load_session_detail(CONFIG.trace_root, session_id)
+    finding = next((f for f in data["findings"] if f.get("id") == finding_id), None)
+    if not finding or not finding.get("repro_spec"):
+        return {"error": "Unknown finding or no recorded reproduction"}
+    try:
+        spec = ReproSpec.model_validate(finding["repro_spec"])
+        return export(spec, finding["summary"], app_id)
+    except ValueError as exc:
+        return {"error": str(exc)[:240]}
 
 
 @mcp.tool(annotations=READ_ONLY)
 def bug_ledger() -> dict:
     """Every unique issue across all runs with its CURRENT fix status — the fix loop, closed.
 
-    Status is evidence-based: an issue gone from a repo's latest run is `verified` (it no
-    longer reproduces = fixed); one still present is `open`. Also returns `update` — what
+    A verified issue requires explicit sign-off. Absence alone is inconclusive. See what
     changed in the most recent run (fixed since last run / new / still-open). This is the
     Bug Ledger tab on the dashboard: re-run after a fix and the issue flips to verified.
     """
@@ -1243,15 +1273,14 @@ async def test_app(
     alias: str | None = None,
     ctx: Context = None,
 ) -> TestAppResult:
-    """ONE CALL: launch the app in a VM, autonomously explore it, and return the bugs found.
+    """Launch the app, autonomously explore it, and return the bugs found.
 
-    This is the hands-free entry point — it does internally what the granular
-    tools do step-by-step. It boots the app in a sandbox, then loops
-    observe → (embedded driver model picks the next action) → act, judging each
-    step for crashes/console errors/broken behavior, until the driver decides it's
-    seen enough or a LoopGuard tripwire (max steps / wall-clock / no-progress)
-    fires. Always tears the sandbox down and writes a replay. Never auto-fixes —
-    it reports reproducible findings for review.
+    Use an isolated test app with disposable data. The three rounds explore
+    goal-related flows, try edge cases including repeated form submissions and
+    check coverage. The result includes scenarios, evidence and skipped checks.
+    Local detection and the heuristic driver work without credentials. Configured
+    model drivers can also judge screenshots. The step, time and progress limits
+    apply across rounds. Inspector tears down the session and writes a replay.
 
     Progress is streamed during the (slow) run, and on completion the result carries
     a clickable `dashboard_url` plus a desktop notification — so you can walk away.
@@ -1458,7 +1487,7 @@ def update_scenario(
 ) -> dict:
     """Record a scenario's outcome once you've tested it.
 
-    status ∈ passed | failed | skipped | blocked. Attach any finding ids
+    status ∈ passed | failed | skipped | blocked | inconclusive. Attach any finding ids
     (from `get_findings`) that this scenario surfaced.
 
     The outcome is appended to the scenario's history in the saved plan, so a later

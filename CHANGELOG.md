@@ -21,13 +21,28 @@ follow [Semantic Versioning](https://semver.org/).
 - Refuse HTTP binds on non-loopback hosts until authentication is added.
 - README: removed the stale "final branch" notice and fixed dead doc links.
 - **Packaging:** renamed the distribution to `inspector-mcp` (the `inspector` PyPI
-  name is taken); version `0.1.0a1`. The import package stays `inspector`.
+  name is taken); version `0.1.0`. The import package stays `inspector`.
 - Pinned `fastmcp==3.4.4` + committed `uv.lock`; split dev tools out of runtime
   extras (`all` no longer pulls pytest/ruff); made **E2B a fully optional extra**.
-- Moved `replicate` + `websocket-client` into base deps so the default detector +
-  CDP capture work out of the box; `.env` is no longer loaded from `site-packages`.
+- Local DOM and accessibility detection is the default. Set `INSPECTOR_DETECTOR=http`
+  or `replicate` to enable screenshot fallback when no controls are exposed.
+  Replicate now requires the `[replicate]` extra. Existing configs that explicitly
+  select Replicate keep that selection. Remove it for keyless local detection.
+- The automatic `test_app` driver uses heuristic exploration without Anthropic
+  credentials. Set `INSPECTOR_DRIVER=replicate` to use the Replicate driver.
+- Android now numbers UI Automator controls, suppresses launcher targets after a
+  crash and groups AndroidRuntime stack frames into one source-linked finding.
+- Local Expo web previews use the project's Metro web command. Sandboxed previews
+  still use the E2B adapter. `websocket-client` is included for CDP capture.
 
 ### Added
+- Three-round goal-driven exploration and per-screen evidence in JSON and HTML.
+- Replay verdicts tied to complete steps and behavioral assertions. Missing evidence
+  stays inconclusive. Confirming a defect keeps it open.
+- Browser and native stack capture, local source maps, React component locations,
+  Playwright and Maestro exports, and the `inspector-mcp run` preview runner.
+- Four-surface benchmarks, a composite GitHub Action, a manual release workflow
+  and optional ONNX, MLX server, OpenAI, Anthropic and Gemini detection.
 - Governance docs: `CONTRIBUTING.md`, `SECURITY.md`, this changelog, and GitHub
   issue/PR templates.
 - `inspector-mcp` CLI (`serve` + `doctor`); import-safe `mcp_server.py` (so

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from inspector.autopilot import _confine, _is_keyboard_key
 from inspector.config import Config
-from inspector.driver import AnthropicDriver, FallbackDriver, ReplicateDriver, get_driver
+from inspector.driver import AnthropicDriver, FallbackDriver, HeuristicDriver, get_driver
 from inspector.models import Element
 
 
@@ -34,9 +34,10 @@ def test_auto_prefers_anthropic_with_key():
     assert isinstance(d, FallbackDriver) and isinstance(d.primary, AnthropicDriver)
 
 
-def test_auto_falls_to_replicate_without_key():
-    d = get_driver(Config(anthropic_api_key=None, driver_backend="auto"))
-    assert isinstance(d, FallbackDriver) and isinstance(d.primary, ReplicateDriver)
+def test_auto_stays_local_without_anthropic():
+    assert isinstance(get_driver(Config()), HeuristicDriver)
+    # An optional detector credential must not also activate a paid driver.
+    assert isinstance(get_driver(Config(replicate_api_token="test")), HeuristicDriver)
 
 
 def test_default_backend_is_auto():

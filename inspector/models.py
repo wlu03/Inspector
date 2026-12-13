@@ -81,6 +81,12 @@ class Element(BaseModel):
     bbox: list[float]  # [x1, y1, x2, y2] as ratios in 0..1
     interactivity: bool = False
     source: str = ""
+    selector: str = ""
+    component: str = ""
+    input_type: str = ""
+    href: str = ""
+    caption: str = ""
+    primary: bool = False
 
     def center_px(self, width: int, height: int) -> tuple[int, int]:
         bbox = (list(self.bbox) + [0, 0, 0, 0])[:4]  # tolerate a malformed bbox
@@ -88,7 +94,9 @@ class Element(BaseModel):
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
         # The detector normalizes bboxes to ratios (0..1); guard kept for safety.
         if max(bbox) <= 1.5:
-            return int(cx * width), int(cy * height)
+            # Remove floating-point noise before truncating fractional pixels.
+            # A center at 620 can round-trip through ratios as 619.9999999999999.
+            return int(round(cx * width, 9)), int(round(cy * height, 9))
         return int(cx), int(cy)
 
 
@@ -118,6 +126,8 @@ class Action(BaseModel):
 
 class ReproStep(BaseModel):
     action: str            # click | type | key | scroll | ...
+    selector: str = ""
+    amount: int = 3
     locator: str = ""      # semantic: the element's label/role, not raw coordinates
     to_locator: str = ""   # where a drag ENDED, again semantic — a drag with only a
                            # start point is just a click, and replays as one
@@ -127,6 +137,19 @@ class ReproStep(BaseModel):
                            # replays downward and never reveals what was above the fold
     text: str | None = None
     key: str | None = None
+
+
+    def has_parameters(self) -> bool:
+        """Reject malformed traces before dispatch or export."""
+        if self.action == "key":
+            return bool(self.key)
+        if self.action == "type":
+            return bool(self.text)
+        if self.action == "navigate":
+            return bool(self.url.strip())
+        if self.action == "scroll":
+            return self.direction in ("", "up", "down") and self.amount > 0
+        return True
 
 
 class ReproSpec(BaseModel):
@@ -145,6 +168,7 @@ class Finding(BaseModel):
     id: str = Field(default_factory=lambda: new_id("fnd"))
     session_id: str = ""
     summary: str = ""
+    check: str = ""
     severity: Severity = Severity.MEDIUM
     confidence: Confidence = Confidence.HIGH
     repro: list[str] = Field(default_factory=list)

@@ -43,11 +43,11 @@ def test_malformed_bbox_does_not_crash():
 def test_unsupported_backend_error_names_the_supported_ones():
     # A user who mis-set INSPECTOR_DETECTOR must learn what IS on offer from the
     # exception alone — the message is the only feedback they get.
-    det = OmniParserDetector(Config(detector_backend="local"))
+    det = OmniParserDetector(Config(detector_backend="typo"))
     with pytest.raises(NotImplementedError) as exc:
         det.detect(_png(8, 8))
     message = str(exc.value)
-    assert "local" in message
+    assert "typo" in message
     for backend in SUPPORTED_BACKENDS:
         assert backend in message
 
@@ -72,4 +72,4 @@ def test_env_example_only_advertises_supported_backends():
             break
         comments.append(line)
     assert comments, "the INSPECTOR_DETECTOR setting should stay documented"
-    assert "local" not in " ".join(comments)
+    assert all(backend in " ".join(comments) for backend in SUPPORTED_BACKENDS)

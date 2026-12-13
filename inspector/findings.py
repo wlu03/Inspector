@@ -68,8 +68,9 @@ def build_repro_spec(session, oracle=None):
     """
     from .models import ReproSpec, ReproStep
 
-    steps: list[ReproStep] = []
-    for entry in getattr(session, "action_log", None) or []:
+    steps = list(getattr(session, "repro_steps", []))
+    # Only legacy sessions need the text parser.
+    for entry in ([] if steps else getattr(session, "action_log", None) or []):
         m = re.match(r"type '(.*)'$", entry)
         if m:
             steps.append(ReproStep(action="type", text=m.group(1)))
@@ -107,9 +108,9 @@ def build_repro_spec(session, oracle=None):
 
     rec = getattr(session, "record", None)
     surface = getattr(getattr(rec, "surface", None), "value", "") or ""
-    route = ""
+    route = getattr(session, "start_route", "")
     cdp = getattr(getattr(session, "adapter", None), "cdp", None)
-    if cdp is not None:
+    if cdp is not None and not hasattr(session, "start_route"):
         try:
             v = cdp.evaluate("window.location.href")
             route = v.strip('"') if isinstance(v, str) else (v or "")

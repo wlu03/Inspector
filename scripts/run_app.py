@@ -3,7 +3,7 @@
 Usage:  python scripts/run_app.py /path/to/some/web/app
 
 Validates the hard parts on a real app — framework/dev-command detection,
-readiness, and OmniParser detection quality — and writes a replay you can open
+readiness, and local detection quality — and writes a replay you can open
 to see what the agent would see. It does NOT drive a full fix loop (that's #6,
 via a real Claude Code agent).
 """

@@ -33,6 +33,7 @@ class ScenarioStatus(str, Enum):
     FAILED = "failed"
     SKIPPED = "skipped"
     BLOCKED = "blocked"
+    INCONCLUSIVE = "inconclusive"
 
 
 class ScenarioRun(BaseModel):
@@ -57,6 +58,7 @@ class Scenario(BaseModel):
     # the steps run. Without it a re-run can only report that nothing crashed, which is
     # the difference between a suite and a smoke test.
     assertions: list[Assertion] = Field(default_factory=list)
+    invalid_assertions: int = 0
     status: ScenarioStatus = ScenarioStatus.PENDING  # the most recent run's verdict
     notes: str = ""  # what actually happened
     finding_ids: list[str] = Field(default_factory=list)  # every finding, across runs
@@ -166,8 +168,8 @@ def _assertions(raw) -> list[Assertion]:
     """Parse a scenario's oracle, dropping anything malformed.
 
     A scenario dict comes straight off a tool call, so one bad assertion must not cost
-    the whole plan — the scenario simply runs with a weaker oracle, which is visible in
-    the saved plan, rather than the call failing.
+    the whole plan — the plan records the invalid count and refuses to sign off
+    the affected scenario until its assertions are corrected.
     """
     out: list[Assertion] = []
     for a in raw or []:
@@ -184,13 +186,16 @@ def build_plan(
 ) -> TestPlan:
     out: list[Scenario] = []
     for s in scenarios or []:
+        raw = s.get("assertions") or []
+        valid = _assertions(raw) if isinstance(raw, list) else []
         out.append(
             Scenario(
                 title=str(s.get("title", "")),
                 rationale=str(s.get("rationale", "")),
                 steps=[str(x) for x in (s.get("steps") or [])],
                 expected=str(s.get("expected", "")),
-                assertions=_assertions(s.get("assertions")),
+                assertions=valid,
+                invalid_assertions=len(raw) - len(valid) if isinstance(raw, list) else 1,
             )
         )
     plan = TestPlan(session_id=session_id, goal=goal, scenarios=out, repo_path=repo_path)
@@ -360,14 +365,7 @@ def parse_step(step: str):
 
 
 def _judge_scenario(session, scenario: Scenario) -> tuple[ScenarioStatus, str]:
-    """The verdict for a scenario whose steps all replayed, and why.
-
-    Evidence only, in order of strength: the scenario's own oracle if it has one (a real
-    check of the thing the scenario is about), otherwise the deterministic findings the
-    walk produced. A scenario with no oracle that files nothing comes back PASSED with
-    the caveat in its notes, because "nothing broke" is genuinely weaker than "the
-    expected thing happened" and the notes are what the owner reads.
-    """
+    """Require a behavioral assertion for a passing scenario."""
     if scenario.assertions:
         from .assertions import evaluate_assertions, summarize
 
@@ -379,9 +377,8 @@ def _judge_scenario(session, scenario: Scenario) -> tuple[ScenarioStatus, str]:
             return ScenarioStatus.PASSED, f"oracle passed — {detail}"
         if overall == "fail":
             return ScenarioStatus.FAILED, f"oracle failed — {detail}"
-        return ScenarioStatus.BLOCKED, f"oracle inconclusive — {detail}"
-    return ScenarioStatus.PASSED, ("steps replayed with no new findings; no oracle on this "
-                                   "scenario, so its expected outcome was not checked")
+        return ScenarioStatus.INCONCLUSIVE, f"oracle inconclusive — {detail}"
+    return ScenarioStatus.INCONCLUSIVE, "Steps replayed without a behavioral assertion"
 
 
 def run_scenario(session, scenario: Scenario) -> ScenarioRun:
@@ -391,11 +388,16 @@ def run_scenario(session, scenario: Scenario) -> ScenarioRun:
     says where it stopped — its own steps have gone from the UI, which is a fact about
     the app worth reading, and it is emphatically not a pass. A scenario that files a new
     finding while it runs is FAILED regardless of what its oracle says. Only a scenario
-    that ran to the end with nothing against it passes.
+    that ran to the end with passing assertions and no new findings passes.
     """
     from .models import ReproSpec
     from .reverify import replay_spec
 
+    if scenario.invalid_assertions:
+        return scenario.record_run(
+            ScenarioStatus.INCONCLUSIVE, session_id=session.record.id,
+            notes=f"Correct {scenario.invalid_assertions} malformed assertion(s) before replay",
+        )
     before = set(session.record.findings)
     parsed = [parse_step(s) for s in scenario.steps]
     steps = [p for p in parsed if p is not None]
@@ -406,6 +408,9 @@ def run_scenario(session, scenario: Scenario) -> ScenarioRun:
             notes="no executable steps: none of this scenario's steps name an action "
                   "(write them as 'click \"Save\"' / 'type \"hi\"' / 'navigate to \"/cart\"')",
         )
+    if unparsed:
+        return scenario.record_run(ScenarioStatus.INCONCLUSIVE, session_id=session.record.id,
+                                   notes=f"{unparsed} unrecognized steps. Replay was skipped.")
     outcome = replay_spec(session, ReproSpec(steps=steps))
     new = [fid for fid in session.record.findings if fid not in before]
     if not outcome.reached:
@@ -417,8 +422,6 @@ def run_scenario(session, scenario: Scenario) -> ScenarioRun:
         status, why = ScenarioStatus.FAILED, f"{len(new)} new finding(s) while walking it"
     else:
         status, why = _judge_scenario(session, scenario)
-    if unparsed:
-        why = f"{why} ({unparsed} step(s) were not instructions and were skipped)"
     return scenario.record_run(status, session_id=session.record.id, notes=why,
                                finding_ids=new)
 

@@ -13,7 +13,6 @@ import json
 import pytest
 
 from inspector.adapters import get_adapter
-from inspector.adapters.expo import ExpoWebAdapter
 from inspector.adapters.local_electron import LocalElectronAdapter
 from inspector.adapters.local_web import LocalWebAdapter
 from inspector.config import Config
@@ -102,11 +101,12 @@ def test_local_electron_still_uses_local_adapter():
     assert not isinstance(adapter, LocalWebAdapter)
 
 
-def test_expo_repo_still_overrides_to_web_preview(tmp_path):
-    """Expo/RN can't boot natively in the Linux plane, so a WEB request on an Expo repo
-    is redirected to the Metro web preview — ahead of any execution-mode routing."""
-    adapter = get_adapter(Surface.WEB, Config(execution="local"), repo_path=_expo_repo(tmp_path))
-    assert isinstance(adapter, ExpoWebAdapter)
+def test_local_expo_web_preview_does_not_require_e2b(tmp_path):
+    repo = _expo_repo(tmp_path)
+    adapter = get_adapter(Surface.WEB, Config(), repo_path=repo)
+    assert isinstance(adapter, LocalWebAdapter)
+    with pytest.raises(PermissionError):
+        get_adapter(Surface.WEB, Config(transport="http"), repo_path=repo)
 
 
 def test_expo_repo_on_android_surface_is_untouched(tmp_path):

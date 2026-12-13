@@ -17,12 +17,13 @@ from .models import (
     Confidence,
     Element,
     Finding,
+    ReproStep,
     SessionRecord,
     SessionState,
     Severity,
     Surface,
 )
-from .perception.detector import OmniParserDetector
+from .perception.detector import OmniParserDetector, merge_elements
 from .paths import safe_repo_path
 from .perception.som import render_set_of_mark
 from .trace import TraceRecorder
@@ -189,14 +190,26 @@ def observation_channels(session, labels=frozenset()) -> dict:
     want = {str(label).lower() for label in labels}
     states: dict = {}
     for e in elements:
+        if (e.selector and e.selector.lower() in want and
+                sum(x.selector.lower() == e.selector.lower() for x in elements) == 1):
+            try:
+                states[e.selector.lower()] = session.adapter.control_state(e.id)
+            except Exception:
+                pass
         lab = (e.label or "").lower()
-        if lab in want and lab not in states:
+        if lab in want and lab not in states and sum(1 for item in elements if item.label.lower() == lab) == 1:
             try:
                 states[lab] = session.adapter.control_state(e.id)
             except Exception:
                 pass
     network = getattr(session, "last_network", []) if supports_network(session.adapter) else None
-    return {"texts": texts, "elements": el, "url": url, "states": states, "network": network}
+    context = {"texts": texts, "elements": el, "url": url, "states": states, "network": network}
+    if cdp:
+        from .probes import snapshot
+        context["notice"] = snapshot(session).get("notices")
+        if context["notice"]:
+            texts.append(context["notice"])
+    return context
 
 
 def _problem_rank(rec: dict) -> tuple[int, int]:
@@ -254,11 +267,14 @@ class Session:
         self.config = config
         self.record = SessionRecord(repo_path=repo_path, surface=surface, goal=goal)
         self.adapter: SurfaceAdapter = get_adapter(surface, config, repo_path=repo_path)
-        self.detector = OmniParserDetector(config)
+        self.detector = None if config.detector_backend == "local" else OmniParserDetector(config)
         self.trace = TraceRecorder(config.trace_root, self.record.id)
         self.guard = LoopGuard(config.max_iterations, config.max_wall_clock_s)
         self.last_elements: list[Element] = []
         self.action_seq = 0
+        self.repro_steps: list[ReproStep] = []
+        self.start_route = ""
+        self.last_target: Element | None = None
         self.plan = None  # TestPlan, set via the set_plan tool
         self.action_log: list[str] = []  # human-readable steps, used for repro
         # The assertion set `check_assertions` last evaluated here — the CORRECT behavior
@@ -300,6 +316,8 @@ class Session:
         self.record.state = SessionState.READY if ready else SessionState.ERROR
         self.trace.save_session(self.record)
         if ready:
+            from .reverify import _current_url
+            self.start_route = _current_url(self)
             self._start_heartbeat()
         return ready
 
@@ -367,17 +385,31 @@ class Session:
         return True
 
     # --- the loop ---
+    def _mark_frame(self, png: bytes) -> bytes:
+        """Use vision only when explicitly configured and the UI exposes no controls."""
+        if self.guard.terminal_reason:
+            self.last_elements = []
+            return png
+        native = self.adapter.detect_elements(png)
+        if native == [] and self.record.surface in (Surface.ANDROID, Surface.IOS):
+            self.guard.terminal_reason = "left_app"
+        elements = native or []
+        # [] is a deliberate refusal (e.g. the Android launcher after a crash).
+        if self.detector is not None and native != [] and not any(e.interactivity for e in elements):
+            vision = self.detector.detect(png)
+            if vision:
+                elements = merge_elements(elements, vision)
+        self.last_elements = elements
+        return render_set_of_mark(png, elements)
+
     def observe(self) -> tuple[bytes, list[Element], list[str]]:
         self.touch()
         self._keepalive()
         self.record.state = SessionState.INTERACTING
         with self._capture_lock:
             png = self.adapter.screenshot()
-            elements = self.adapter.detect_elements(png)  # native a11y tree, if any
-            if elements is None:
-                elements = self.detector.detect(png)       # else OmniParser vision
-            self.last_elements = elements
-            som = render_set_of_mark(png, elements)
+            som = self._mark_frame(png)
+            elements = self.last_elements
             self.trace.save_frame(som)
             logs = self.adapter.logs()
             network = self._capture_network()
@@ -412,6 +444,8 @@ class Session:
         indistinguishable from an action that ran and did nothing.
         """
         self.touch()
+        if self.guard.terminal_reason:
+            raise RuntimeError(f"Session stopped ({self.guard.terminal_reason}). Relaunch before acting.")
         self.guard.tick()
         self._keepalive()
         described = self._describe_action(
@@ -438,7 +472,21 @@ class Session:
                     click_xy = [input_action.x, input_action.y]
                 if input_action.to_x is not None and input_action.to_y is not None:
                     drop_xy = [input_action.to_x, input_action.to_y]
+                target = next((e for e in self.last_elements if e.id == target_id), None)
+                dest = next((e for e in self.last_elements if e.id == to_id), None)
+                step = ReproStep(
+                    action=action_type.value, locator=target.label if target else (
+                        f"({coords[0]}, {coords[1]})" if coords else ""),
+                    selector=target.selector if target else "",
+                    to_locator=dest.label if dest else (
+                        f"({to_coords[0]}, {to_coords[1]})" if to_coords else ""),
+                    text=text, key=key, url=input_action.url, amount=input_action.amount,
+                    direction=input_action.direction,
+                )
                 self._dispatch(input_action)
+                self.last_target = target
+                self.repro_steps.append(step)
+                self.last_assertions = []
                 # Logged only once it actually happened: the action log IS the repro
                 # script, so a refused navigate left in it would produce a spec that
                 # replays a step the app never took.
@@ -476,11 +524,7 @@ class Session:
             self.trace.record_action(action)
             self.action_seq += 1
 
-            elements = self.adapter.detect_elements(after)  # native a11y tree, if any
-            if elements is None:
-                elements = self.detector.detect(after)       # else OmniParser vision
-            self.last_elements = elements
-            som = render_set_of_mark(after, elements)
+            som = self._mark_frame(after)
         return som, changed, logs
 
     def audit(self) -> tuple[dict, list[str]]:
@@ -510,6 +554,12 @@ class Session:
             if not finding.repro:
                 finding.repro = self.action_log[-4:] or ["deterministic DOM audit"]
             finding.repro_spec = build_repro_spec(self)
+            if getattr(self.trace, "_frame_n", 0):
+                finding.screenshot_refs = [f"frame_{self.trace._frame_n - 1:04d}.png"]
+            if getattr(self, "last_target", None):
+                finding.bbox = self.last_target.bbox
+                if self.last_target.component and finding.suspected_area in ("", "(from log tap)"):
+                    finding.suspected_area = self.last_target.component
             self.trace.save_finding(finding)
             self.record.findings.append(finding.id)
             new_ids.append(finding.id)
@@ -587,6 +637,9 @@ class Session:
         """
         x, y = self._point(target_id, coords)
         to_x, to_y = self._point(to_id, to_coords)
+        if action_type in (ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.DRAG,
+                           ActionType.RIGHT_CLICK, ActionType.HOVER) and x is None:
+            raise ValueError("Pointer input requires a target or coordinates")
         if action_type == ActionType.DRAG and (to_x is None or to_y is None):
             raise ValueError("drag needs a destination: pass to_id or to_coords")
         if action_type == ActionType.NAVIGATE and not (url or "").strip():
@@ -718,6 +771,15 @@ class Session:
         candidates = detection.scan_logs(logs, self.record.id, self.record.trace_id)
         candidates += network_findings(network, self.record.id, self.record.trace_id)
         for finding in candidates:
+            if (finding.severity == Severity.CRITICAL and
+                    self.record.surface in (Surface.IOS, Surface.ANDROID)):
+                self.guard.terminal_reason = "app_crash"
+                self.last_elements = []
+            if finding.logs and getattr(self.record, "repo_path", None):
+                from .sourcemap import resolve_stack
+                location = resolve_stack(self.record.repo_path, finding.logs)
+                if location:
+                    finding.suspected_area = location
             sig = detection.finding_signature(finding)
             if sig in self._seen_findings:
                 continue  # de-dup repeats across observe/act calls
@@ -725,6 +787,12 @@ class Session:
             if not finding.repro:
                 finding.repro = self.action_log[-4:] or ["(observed without prior actions)"]
             finding.repro_spec = build_repro_spec(self)
+            if getattr(self.trace, "_frame_n", 0):
+                finding.screenshot_refs = [f"frame_{self.trace._frame_n - 1:04d}.png"]
+            if getattr(self, "last_target", None):
+                finding.bbox = self.last_target.bbox
+                if self.last_target.component and finding.suspected_area in ("", "(from log tap)"):
+                    finding.suspected_area = self.last_target.component
             self.trace.save_finding(finding)
             self.record.findings.append(finding.id)
             new += 1

@@ -52,6 +52,7 @@ def test_build_plan_parses_the_scenario_oracle_and_drops_junk():
     ]}])
     [a] = plan.scenarios[0].assertions
     assert a.kind == AssertionKind.TEXT and a.target == "Saved"
+    assert plan.scenarios[0].invalid_assertions == 1
 
 
 # --- cross-run accumulation ---------------------------------------------------

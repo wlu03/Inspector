@@ -1,0 +1,13 @@
+{
+  "surface": "android",
+  "screens": ["Settings"],
+  "bugs": [
+    {
+      "id": "BUG-01",
+      "screen": "Settings",
+      "severity": "critical",
+      "summary": "Save throws a NullPointerException before confirmation",
+      "crash_signature": "NullPointerException"
+    }
+  ]
+}
