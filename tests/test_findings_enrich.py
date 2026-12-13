@@ -29,3 +29,20 @@ def test_dedup_signature_stable():
     a = scan_logs(LINES)
     b = scan_logs(LINES)
     assert finding_signature(a[0]) == finding_signature(b[0])
+
+
+def test_logcat_runtime_crash_is_one_finding_with_stack():
+    lines = [
+        "222 222 D AndroidRuntime: Calling main entry com.android.commands.uiautomator.Launcher",
+        "222 222 D AndroidRuntime: Shutting down VM",
+        "123 123 E AndroidRuntime: FATAL EXCEPTION: main",
+        "123 123 E AndroidRuntime: Process: com.example, PID: 123",
+        "123 123 E AndroidRuntime: java.lang.NullPointerException: null object reference",
+        "123 123 E AndroidRuntime:   at com.example.MainActivity.onCreate(MainActivity.java:29)",
+        "123 123 E AndroidRuntime:   at android.view.View.performClick(View.java:7659)",
+    ]
+    crash, other = scan_logs([*lines, "[console.error] another failure"])
+    assert crash.severity == Severity.CRITICAL
+    assert crash.suspected_area == "MainActivity.java:29"
+    assert crash.logs == lines[2:]
+    assert other.severity == Severity.MEDIUM

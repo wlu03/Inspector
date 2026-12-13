@@ -21,7 +21,9 @@ class AdbTransport:
         ssh_host: str | None = None,
         ssh_user: str | None = None,
         ssh_key: str | None = None,
+        adb_bin: str = "adb",
     ):
+        self.adb_bin = adb_bin
         self.serial = serial
         self.ssh_host = ssh_host
         self.ssh_user = ssh_user
@@ -29,7 +31,7 @@ class AdbTransport:
 
     # --- pure: build the argv (so tests don't need a device) ---
     def build_argv(self, adb_args: list[str]) -> list[str]:
-        adb = ["adb", "-s", self.serial, *adb_args]
+        adb = [self.adb_bin, "-s", self.serial, *adb_args]
         if not self.ssh_host:
             return adb
         target = f"{self.ssh_user}@{self.ssh_host}" if self.ssh_user else self.ssh_host
@@ -52,7 +54,10 @@ class AdbTransport:
         return r
 
     def shell(self, cmd: str, timeout: int = 60) -> str:
-        return self.run(["shell", cmd], timeout).stdout.decode("utf-8", "replace")
+        result = self.run(["shell", cmd], timeout)
+        if cmd.startswith("input ") and result.returncode != 0:
+            raise RuntimeError(f"adb input failed (exit {result.returncode})")
+        return result.stdout.decode("utf-8", "replace")
 
     def exec_out(self, cmd: str, timeout: int = 60) -> bytes:
         # exec-out is binary-clean (no shell CRLF translation) — required for screencap

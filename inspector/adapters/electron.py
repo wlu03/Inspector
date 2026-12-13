@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
-import io
 import json
 import os
 import shlex
@@ -41,14 +39,14 @@ class ElectronAdapter(DesktopAdapter):
 
     surface = Surface.ELECTRON
 
+    cdp_port = ELECTRON_CDP_PORT
+
     def __init__(self, config):
         super().__init__(config)
         self._name_hints: list[str] = []
         self._pre_windows: set[str] = set()
-        self.window_id: str | None = None
         self._console_started = False
         self._console_seen = 0
-        self._last_crop: tuple[int, int, int, int] | None = None
 
     def launch(self, repo_path: str, dev_command: str | None = None) -> None:
         self.project = detect_project(repo_path, Surface.ELECTRON)
@@ -83,7 +81,7 @@ class ElectronAdapter(DesktopAdapter):
             time.sleep(0.5)
         if not wid:
             return False
-        self.window_id = wid
+        self._window_id = wid
         self._fit_window(wid)
         self._kill_panel()  # keep the OS dock out of the cropped frame
         # gate readiness on the renderer being inspectable — console capture (where
@@ -94,54 +92,9 @@ class ElectronAdapter(DesktopAdapter):
         time.sleep(1.0)  # let it paint before the first screenshot
         return True
 
-    # --- perception overrides (crop to the Electron window) ---
-    def screenshot(self) -> bytes:
-        png = self.sandbox.screenshot()
-        geo = self._window_geometry()
-        if geo is None and self._last_crop is not None:
-            geo = self._last_crop  # keep last-known-good crop when geometry flakes
-        if geo is None:
-            return png
-        x, y, w, h = geo
-        from PIL import Image  # lazy
-
-        im = Image.open(io.BytesIO(png)).convert("RGB")
-        box = (max(x, 0), max(y, 0), min(x + w, im.width), min(y + h, im.height))
-        if box[2] <= box[0] or box[3] <= box[1]:
-            return png
-        self._last_crop = (box[0], box[1], box[2] - box[0], box[3] - box[1])
-        out = io.BytesIO()
-        im.crop(box).save(out, format="PNG")
-        return out.getvalue()
-
-    def screen_size(self) -> tuple[int, int]:
-        if self._last_crop:
-            return self._last_crop[2], self._last_crop[3]
-        return self.sandbox.screen_size()
-
-    def input(self, action) -> None:
-        # translate crop-relative coords back to absolute desktop coords
-        if self._last_crop:
-            x0, y0, _, _ = self._last_crop
-            action = dataclasses.replace(
-                action,
-                x=None if action.x is None else action.x + x0,
-                y=None if action.y is None else action.y + y0,
-                to_x=None if action.to_x is None else action.to_x + x0,
-                to_y=None if action.to_y is None else action.to_y + y0,
-            )
-        super().input(action)
-
     def logs(self) -> list[str]:
         """Dev-server stdout/stderr plus new renderer-console lines (CDP)."""
         return self.sandbox.drain_logs() + self._read_console()
-
-    def rendered_elements(self) -> list[str]:
-        """Visible interactive elements in the live DOM. Electron is Chromium, so it
-        reuses the exact web/CDP workflow — only the debugging port differs (9223)."""
-        from .cdp import dom_labels
-
-        return dom_labels(self.sandbox, ELECTRON_CDP_PORT)
 
     # --- setup helpers ---
     def _ensure_node(self) -> None:
@@ -202,24 +155,6 @@ class ElectronAdapter(DesktopAdapter):
         self.sandbox.run_sync(
             "xfce4-panel --quit 2>/dev/null; pkill -f xfce4-panel 2>/dev/null; true"
         )
-
-    def _window_geometry(self) -> tuple[int, int, int, int] | None:
-        if not self.window_id:
-            return None
-        res = self.sandbox.run_sync(
-            f"xdotool getwindowgeometry --shell {self.window_id} 2>/dev/null || true"
-        )
-        if not (res and getattr(res, "stdout", "")):
-            return None
-        vals: dict[str, str] = {}
-        for line in res.stdout.splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                vals[k.strip()] = v.strip()
-        try:
-            return int(vals["X"]), int(vals["Y"]), int(vals["WIDTH"]), int(vals["HEIGHT"])
-        except (KeyError, ValueError):
-            return None
 
     def _enumerate_windows(self) -> set[str]:
         res = self.sandbox.run_sync("xdotool search --onlyvisible --name '.+' || true")

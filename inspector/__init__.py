@@ -5,4 +5,4 @@ The package is intentionally importable without the heavy optional SDKs
 so `import inspector` and the pure unit tests work with just pydantic + pillow.
 """
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"

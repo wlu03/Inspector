@@ -1,5 +1,8 @@
 # 11 — Implementation Steps (build-ready)
 
+> This original plan predates local detection. See the [core loop](04-core-loop.md)
+> for the current defaults and [optional services](12-accounts-and-services.md) for setup.
+
 Every part broken into ordered, concrete steps with the exact APIs/commands to call. This is the granular companion to [08 — Build Plan](08-roadmap.md) (the inventory) and [02 — Architecture](02-architecture.md) (the shape). Items to confirm against pinned versions are marked **[VERIFY]**. A concrete API cheat-sheet is in the [Appendix](#appendix--concrete-api-cheat-sheet).
 
 Pinned baselines used below: FastMCP 2.x · `e2b-desktop` Python v2.x · MCP spec 2025-11-25 · OmniParser V2 (microsoft/OmniParser master).

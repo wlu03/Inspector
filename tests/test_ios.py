@@ -1,5 +1,7 @@
 import json
 
+import pytest
+
 from inspector.adapters.ios import (
     IOSAdapter,
     first_iphone_udid,
@@ -9,7 +11,6 @@ from inspector.adapters.ios import (
     idb_text_cmd,
     ios_build_command,
     locate_app_command,
-    merge_elements,
     parse_describe_all,
     parse_screen_points,
 )
@@ -17,6 +18,7 @@ from inspector.adapters.base import InputAction
 from inspector.config import Config
 from inspector.launch.detect import detect_project
 from inspector.models import ActionType, Element
+from inspector.perception.detector import merge_elements
 from inspector.planes.macos import RunResult, decode_screenshot, scp_argv, ssh_argv
 
 
@@ -256,3 +258,54 @@ def test_all_iphone_udids_pool_for_fleet():
     ]}})
     assert all_iphone_udids(j) == ["A", "C"]   # iPads excluded, order kept
     assert first_iphone_udid(j) == "A"
+
+
+def test_already_running_iphone_survives_teardown():
+    devices = json.dumps({"devices": {"rt": [
+        {"name": "iPhone 15", "udid": "OFF", "state": "Shutdown"},
+        {"name": "iPhone 16", "udid": "ON", "state": "Booted"},
+    ]}})
+    a = _adapter({"list devices": devices, "boot ON": RunResult("", "already booted", 1)})
+    a.udid = None
+    a._ensure_device()
+    a.teardown()
+    assert a.udid == "ON"
+    assert "xcrun simctl bootstatus ON" in a.plane.calls
+    assert not any("shutdown" in cmd for cmd in a.plane.calls)
+
+
+def test_only_the_claiming_session_can_shut_down_a_new_simulator():
+    owner, other = _adapter(), _adapter()
+    owner._ensure_device()
+    try:
+        with pytest.raises(RuntimeError, match="already in use"):
+            other._ensure_device()
+        other.teardown()
+        assert not any("shutdown" in cmd for cmd in other.plane.calls)
+        with pytest.raises(RuntimeError, match="already in use"):
+            other._ensure_device()
+    finally:
+        owner.teardown()
+    assert owner.plane.calls.count("xcrun simctl shutdown UDID") == 1
+    other._ensure_device()
+    other.teardown()
+
+
+def test_ios_state_and_marks_share_visible_node_order():
+    a = _adapter({"describe-all": json.dumps([
+        {"AXFrame": "{{0, 900}, {100, 40}}", "type": "Button", "AXLabel": "Below fold"},
+        {"AXFrame": "{{0, -20}, {100, 60}}", "type": "TextField", "AXValue": "7"},
+        {"AXFrame": "{{0, 30}, {50, 30}}", "type": "Image", "AXLabel": "Logo"},
+    ])})
+    field, image = a.detect_elements(b"PNG")
+    assert field.id == 0 and field.center_px(*a.screen_size()) == (50, 20)
+    assert image.id == 1 and not image.interactivity
+    assert a.control_state(field.id)["value"] == "7"
+
+
+def test_ios_screenshot_selects_the_simulator_used_for_taps(monkeypatch):
+    a = IOSAdapter(Config(macos_ios_udid="TEST-UDID"))
+    commands = []
+    monkeypatch.setattr(a.plane, "run_sync", lambda cmd, timeout: commands.append(cmd))
+    a.screenshot()
+    assert "simctl io TEST-UDID screenshot" in commands[0]

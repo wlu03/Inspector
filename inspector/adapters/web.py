@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import dataclasses
-import io
 import json
 import shlex
 import time
@@ -145,15 +143,14 @@ class WebAdapter(DesktopAdapter):
 
     surface = Surface.WEB
 
+    cdp_port = CDP_PORT
+
     def __init__(self, config):
         super().__init__(config)
         self._port = 5173
         self._url: str | None = None
-        self._window_id: str | None = None
         self._console_seen = 0
         self._console_started = False
-        # (x0, y0, w, h) of the last screenshot crop, so clicks map back correctly.
-        self._last_crop: tuple[int, int, int, int] | None = None
 
     def launch(self, repo_path: str, dev_command: str | None = None) -> None:
         self.project = detect_project(repo_path, Surface.WEB)
@@ -226,55 +223,9 @@ class WebAdapter(DesktopAdapter):
         time.sleep(2.0)
         return True
 
-    # --- perception / action overrides ---
-    def screenshot(self) -> bytes:
-        """(b) Crop the full-desktop screenshot to just the app window."""
-        png = self.sandbox.screenshot()
-        geo = self._window_geometry()
-        if geo is None and self._last_crop is not None:
-            geo = self._last_crop  # keep last-known-good crop when geometry flakes
-        if geo is None:
-            return png
-        x, y, w, h = geo
-        from PIL import Image  # lazy
-
-        im = Image.open(io.BytesIO(png)).convert("RGB")
-        box = (max(x, 0), max(y, 0), min(x + w, im.width), min(y + h, im.height))
-        if box[2] <= box[0] or box[3] <= box[1]:
-            return png
-        self._last_crop = (box[0], box[1], box[2] - box[0], box[3] - box[1])
-        out = io.BytesIO()
-        im.crop(box).save(out, format="PNG")
-        return out.getvalue()
-
-    def screen_size(self) -> tuple[int, int]:
-        # Coordinates are computed against the cropped image, so report its size.
-        if self._last_crop:
-            return self._last_crop[2], self._last_crop[3]
-        return self.sandbox.screen_size()
-
-    def input(self, action) -> None:
-        # Translate crop-relative coords back to absolute desktop coords.
-        if self._last_crop:
-            x0, y0, _, _ = self._last_crop
-            action = dataclasses.replace(
-                action,
-                x=None if action.x is None else action.x + x0,
-                y=None if action.y is None else action.y + y0,
-                to_x=None if action.to_x is None else action.to_x + x0,
-                to_y=None if action.to_y is None else action.to_y + y0,
-            )
-        super().input(action)
-
     def logs(self) -> list[str]:
         """Dev-server stdout/stderr plus new browser-console lines (a)."""
         return self.sandbox.drain_logs() + self._read_console()
-
-    def rendered_elements(self) -> list[str]:
-        """Visible interactive elements actually in the live DOM (via CDP). The
-        per-surface hook for the code-aware missing-element oracle."""
-        from .cdp import dom_labels
-        return dom_labels(self.sandbox, CDP_PORT)
 
     def audit_dom(self) -> dict:
         """Deterministic DOM audit over CDP (axe-core, broken images, unlabeled inputs)."""
@@ -378,24 +329,6 @@ class WebAdapter(DesktopAdapter):
             if _is_app_window(name):
                 return wid
         return None
-
-    def _window_geometry(self) -> tuple[int, int, int, int] | None:
-        if not self._window_id:
-            return None
-        res = self.sandbox.run_sync(
-            f"xdotool getwindowgeometry --shell {self._window_id} 2>/dev/null || true"
-        )
-        if not (res and getattr(res, "stdout", "")):
-            return None
-        vals: dict[str, str] = {}
-        for line in res.stdout.splitlines():
-            if "=" in line:
-                k, v = line.split("=", 1)
-                vals[k.strip()] = v.strip()
-        try:
-            return int(vals["X"]), int(vals["Y"]), int(vals["WIDTH"]), int(vals["HEIGHT"])
-        except (KeyError, ValueError):
-            return None
 
     def _start_console_capture(self) -> None:
         if self._console_started:

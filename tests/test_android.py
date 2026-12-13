@@ -5,6 +5,10 @@ transport, and the uiautomator/wm-size/keycode parsers.
 """
 from __future__ import annotations
 
+from unittest.mock import Mock
+
+import pytest
+
 from inspector.adapters.android import (
     AndroidAdapter,
     escape_text,
@@ -230,8 +234,109 @@ def test_local_runtime_serial_matches_port():
     assert rt.serial == "emulator-5556"
 
 
+def test_local_runtime_avoids_another_emulator_and_only_stops_its_child(monkeypatch):
+    from inspector.planes import android
+
+    monkeypatch.setattr(android, "_emu_port_seq", iter([5554, 5556, 5558]))
+    run = Mock(side_effect=[
+        Mock(stdout="List of devices attached\nemulator-5554\tdevice\nemulator-5556\toffline"),
+        Mock(stdout="1\n"),
+    ])
+    popen = Mock()
+    popen.return_value.poll.return_value = None
+    monkeypatch.setattr(android.subprocess, "run", run)
+    monkeypatch.setattr(android.subprocess, "Popen", popen)
+    rt = android.LocalEmulatorRuntime(Config(), avd="inspector")
+    assert rt.start() == "emulator-5558"
+    assert "5558" in popen.call_args.args[0]
+    assert "emulator-5558" in run.call_args.args[0]
+    rt.stop()
+    rt.stop()
+    popen.return_value.terminate.assert_called_once_with()
+    assert run.call_count == 2  # no adb emu kill on a potentially reused serial
+
+
+def test_fixed_in_use_port_does_not_start_or_kill_a_device(monkeypatch):
+    from inspector.planes import android
+
+    run = Mock(return_value=Mock(stdout="emulator-5554\tdevice"))
+    popen = Mock()
+    monkeypatch.setattr(android.subprocess, "run", run)
+    monkeypatch.setattr(android.subprocess, "Popen", popen)
+    rt = android.LocalEmulatorRuntime(Config(), avd="inspector", port=5554)
+    with pytest.raises(RuntimeError, match="already in use"):
+        rt.start()
+    rt.stop()
+    popen.assert_not_called()
+    assert run.call_count == 1
+
+
 def test_android_adapter_defaults_to_local_transport():
     # default runtime is local → adb transport has no ssh host
     a = AndroidAdapter(Config())
     t = a._make_transport("emulator-5554")
     assert t.ssh_host is None and t.serial == "emulator-5554"
+
+
+def test_android_marks_use_visible_frame_and_keep_repeated_labels(monkeypatch):
+    import io
+
+    from PIL import Image
+
+    xml = """<hierarchy rotation="1">
+      <node class="android.widget.Button" bounds="[0,0][30,40]" enabled="false"/>
+      <node clickable="true" bounds="bad"/>
+      <node clickable="true" bounds="[10,20][10,40]"/>
+      <node clickable="true" bounds="[500,20][510,40]"/>
+      <node clickable="true" bounds="[-20,10][40,30]">
+        <node text="Edit"/>
+      </node>
+      <node class="android.widget.Button" bounds="[240,20][320,60]" text="Edit"/>
+      <node class="android.widget.EditText" bounds="[80,90][120,110]"
+            text="private" password="true" resource-id="com.example:id/pin"/>
+      <node checkable="true" bounds="[200,100][300,230]" content-desc="Notify"/>
+    </hierarchy>"""
+    a = _adapter()
+    monkeypatch.setattr(a.adb, "shell", lambda cmd, timeout: xml)
+    frame = io.BytesIO()
+    Image.new("RGB", (400, 200)).save(frame, "PNG")
+    els = a.detect_elements(frame.getvalue())
+    assert a.screen_size() == (400, 200)
+    assert [(e.id, e.label) for e in els] == [(0, "Edit"), (1, "Edit"), (2, "pin"), (3, "Notify")]
+    assert all(e.source == "uiautomator" and e.interactivity for e in els)
+    assert [e.center_px(*a.screen_size()) for e in els] == [
+        (20, 20), (280, 40), (100, 100), (250, 150),
+    ]
+
+
+def test_android_missing_or_timed_out_tree_allows_fallback(monkeypatch):
+    import subprocess
+
+    a = _adapter()
+    assert a.detect_elements(b"") is None
+    assert "uiautomator dump" in a.adb.calls[-1]
+
+    def timeout(cmd, timeout):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+
+    monkeypatch.setattr(a.adb, "shell", timeout)
+    assert a.detect_elements(b"") is None
+    assert a.rendered_elements() == []
+
+
+def test_android_type_taps_marked_field_first():
+    a = _adapter()
+    a.input(InputAction(ActionType.TYPE, x=90, y=180, text="hi"))
+    assert a.adb.calls == ["input tap 90 180", "input text hi"]
+
+
+def test_android_crash_keeps_app_pid(monkeypatch):
+    a = _adapter()
+    a.package = "com.example"
+    pids = iter(["123", ""])
+    seen = []
+    monkeypatch.setattr(a.adb, "shell", lambda cmd: next(pids))
+    monkeypatch.setattr(a.adb, "logcat", lambda buffers, pid: seen.append(pid) or "")
+    a.logs()
+    a.logs()
+    assert seen == ["123", "123"]

@@ -43,11 +43,20 @@ class SessionState(str, Enum):
 class ActionType(str, Enum):
     CLICK = "click"
     DOUBLE_CLICK = "double_click"
+    RIGHT_CLICK = "right_click"
+    HOVER = "hover"
     TYPE = "type"
     SCROLL = "scroll"
     DRAG = "drag"
     KEY = "key"
     WAIT = "wait"
+    # Navigation is not an input event — it goes to the adapter's own hooks, which
+    # answer with a bool, because a surface that cannot navigate has to say so rather
+    # than no-op its way into "the bogus route rendered fine".
+    NAVIGATE = "navigate"
+    BACK = "back"
+    FORWARD = "forward"
+    RELOAD = "reload"
 
 
 class Severity(str, Enum):
@@ -72,6 +81,12 @@ class Element(BaseModel):
     bbox: list[float]  # [x1, y1, x2, y2] as ratios in 0..1
     interactivity: bool = False
     source: str = ""
+    selector: str = ""
+    component: str = ""
+    input_type: str = ""
+    href: str = ""
+    caption: str = ""
+    primary: bool = False
 
     def center_px(self, width: int, height: int) -> tuple[int, int]:
         bbox = (list(self.bbox) + [0, 0, 0, 0])[:4]  # tolerate a malformed bbox
@@ -79,7 +94,9 @@ class Element(BaseModel):
         cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
         # The detector normalizes bboxes to ratios (0..1); guard kept for safety.
         if max(bbox) <= 1.5:
-            return int(cx * width), int(cy * height)
+            # Remove floating-point noise before truncating fractional pixels.
+            # A center at 620 can round-trip through ratios as 619.9999999999999.
+            return int(round(cx * width, 9)), int(round(cy * height, 9))
         return int(cx), int(cy)
 
 
@@ -90,6 +107,13 @@ class Action(BaseModel):
     type: ActionType
     target_id: int | None = None
     coords: list[int] | None = None
+    # Where a DRAG ended, and how a SCROLL was aimed. Without them the record of a drag
+    # is indistinguishable from a click at its start point, and every scroll reads as the
+    # default downward one — a re-run script that quietly does something else.
+    to_coords: list[int] | None = None
+    direction: str | None = None
+    amount: int | None = None
+    url: str | None = None  # where a NAVIGATE went
     text: str | None = None
     key: str | None = None
     ts: str = Field(default_factory=_now)
@@ -102,9 +126,30 @@ class Action(BaseModel):
 
 class ReproStep(BaseModel):
     action: str            # click | type | key | scroll | ...
+    selector: str = ""
+    amount: int = 3
     locator: str = ""      # semantic: the element's label/role, not raw coordinates
+    to_locator: str = ""   # where a drag ENDED, again semantic — a drag with only a
+                           # start point is just a click, and replays as one
+    url: str = ""          # the route a navigate step went to; without it a replay
+                           # starts on the home screen and never reaches the bug
+    direction: str = ""    # how a scroll was aimed; a step that keeps only "scroll"
+                           # replays downward and never reveals what was above the fold
     text: str | None = None
     key: str | None = None
+
+
+    def has_parameters(self) -> bool:
+        """Reject malformed traces before dispatch or export."""
+        if self.action == "key":
+            return bool(self.key)
+        if self.action == "type":
+            return bool(self.text)
+        if self.action == "navigate":
+            return bool(self.url.strip())
+        if self.action == "scroll":
+            return self.direction in ("", "up", "down") and self.amount > 0
+        return True
 
 
 class ReproSpec(BaseModel):
@@ -123,6 +168,7 @@ class Finding(BaseModel):
     id: str = Field(default_factory=lambda: new_id("fnd"))
     session_id: str = ""
     summary: str = ""
+    check: str = ""
     severity: Severity = Severity.MEDIUM
     confidence: Confidence = Confidence.HIGH
     repro: list[str] = Field(default_factory=list)

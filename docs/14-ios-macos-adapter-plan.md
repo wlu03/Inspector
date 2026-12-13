@@ -1,5 +1,8 @@
 # iOS + macOS-native Adapter — Build Plan
 
+> The [current loop](04-core-loop.md) uses idb for iOS marks. Vision fallback
+> is opt-in and only runs when the tree exposes no interactive controls.
+
 > ⚡ **Update — local-first execution (default).** `config.execution="local"` (the default) runs iOS/Android/desktop/native surfaces **directly on the host** (subprocess, host toolchains, no upload), not in a VM. `MacOSPlane(local=True)` runs `simctl`/`idb` via subprocess; `IOSAdapter` builds in place. Trade-off: no sandbox isolation (the app runs with your privileges — fine for your own dev builds); benefit: no 30GB tart image, far lighter setup. Set `execution="vm"` to use the tart plane below. The VM plane (this doc) remains the isolated/CI path. Local iOS still needs `idb` + one iOS runtime installed locally (~7GB), but no tart.
 
 

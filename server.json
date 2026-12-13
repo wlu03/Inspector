@@ -1,8 +1,8 @@
 {
-  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-07-09/server.schema.json",
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.wlu03/inspector-mcp",
-  "description": "MCP server that lets a coding agent see, operate, and test the app it built — web, Electron, Android, iOS — via pure computer-use, and feed back reproducible findings.",
-  "version": "0.1.0a1",
+  "description": "Test web, Electron, Android and iOS apps locally with numbered controls and replayable findings.",
+  "version": "0.1.0",
   "repository": {
     "url": "https://github.com/wlu03/Inspector",
     "source": "github"
@@ -11,13 +11,25 @@
     {
       "registryType": "pypi",
       "identifier": "inspector-mcp",
-      "version": "0.1.0a1",
-      "transport": { "type": "stdio" },
+      "version": "0.1.0",
+      "transport": {
+        "type": "stdio"
+      },
       "environmentVariables": [
         {
+          "name": "INSPECTOR_DETECTOR",
+          "description": "Local DOM and accessibility detection by default. Optional fallback via http, replicate, onnx, mlx, openai, anthropic or gemini.",
+          "isRequired": false
+        },
+        {
+          "name": "INSPECTOR_OMNIPARSER_URL",
+          "description": "Base URL of your OmniParser server when INSPECTOR_DETECTOR=http.",
+          "isRequired": false
+        },
+        {
           "name": "REPLICATE_API_TOKEN",
-          "description": "Replicate token for the OmniParser element detector (Set-of-Mark grounding). Required for the default detector.",
-          "isRequired": true,
+          "description": "Only for the optional Replicate backend. Install inspector-mcp[replicate] and set INSPECTOR_DETECTOR=replicate.",
+          "isRequired": false,
           "isSecret": true
         },
         {
@@ -31,6 +43,34 @@
           "description": "Optional: brain for the autonomous test_app autopilot. The host agent is the brain by default.",
           "isRequired": false,
           "isSecret": true
+        },
+        {
+          "name": "INSPECTOR_VISION_MODEL",
+          "description": "Model ID for OpenAI, Anthropic, Gemini, MLX or the local ONNX file path.",
+          "isRequired": false
+        },
+        {
+          "name": "INSPECTOR_MLX_URL",
+          "description": "Loopback base URL for a local MLX vision server.",
+          "isRequired": false
+        },
+        {
+          "name": "OPENAI_API_KEY",
+          "description": "Optional key for the openai vision fallback.",
+          "isSecret": true,
+          "isRequired": false
+        },
+        {
+          "name": "GEMINI_API_KEY",
+          "description": "Optional key for the gemini vision fallback.",
+          "isSecret": true,
+          "isRequired": false
+        }
+      ],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "value": "serve"
         }
       ]
     }

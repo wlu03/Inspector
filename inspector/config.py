@@ -72,17 +72,23 @@ class Config:
     replicate_api_token: str | None = None
     anthropic_api_key: str | None = None
 
-    # Detector: "replicate" (hosted OmniParser) | "http" (self-hosted) | "local"
-    detector_backend: str = "replicate"
+    # DOM/accessibility first. Only an explicit vision fallback can send a screenshot.
+    detector_backend: str = "local"
+    vision_model: str = ""
+    openai_api_key: str | None = None
+    gemini_api_key: str | None = None
+    mlx_endpoint: str = "http://127.0.0.1:8080"
     omniparser_endpoint: str | None = None
     omniparser_ref: str = DEFAULT_OMNIPARSER_REF
 
-    # Driver: the brain for the one-call `test_app` autopilot. "replicate" only for now.
-    driver_backend: str = "auto"  # auto → Claude when a key is present, else replicate
+    # The test_app autopilot is independent of element detection.
+    driver_backend: str = "auto"
     driver_ref: str = DEFAULT_DRIVER_REF
-    # Anthropic-brain model (when driver_backend="anthropic"). Cheaper than Opus by
-    # default; override with INSPECTOR_DRIVER_MODEL (e.g. claude-haiku-4-5 = cheapest).
-    driver_model: str = "claude-sonnet-4-6"
+    # Anthropic-brain model (when driver_backend="anthropic"). Frontier by default: the
+    # brain IS the quality ceiling of an autonomous run, and a smarter model that finds
+    # the bug in 8 steps beats a cheaper one that burns 30 and misses it. Override with
+    # INSPECTOR_DRIVER_MODEL (e.g. claude-sonnet-5, or claude-haiku-4-5 = cheapest).
+    driver_model: str = "claude-opus-5"
 
     # macOS/iOS plane (tart VM). If macos_host is set, connect to an already-running
     # Mac/guest over SSH and skip tart (dev: localhost). Else tart clones the golden image.
@@ -196,12 +202,16 @@ class Config:
             e2b_api_key=os.getenv("E2B_API_KEY"),
             replicate_api_token=os.getenv("REPLICATE_API_TOKEN"),
             anthropic_api_key=os.getenv("ANTHROPIC_API_KEY"),
-            detector_backend=_env("INSPECTOR_DETECTOR", default="replicate") or "replicate",
+            vision_model=_env("INSPECTOR_VISION_MODEL") or "",
+            openai_api_key=_env("OPENAI_API_KEY"),
+            gemini_api_key=_env("GEMINI_API_KEY"),
+            mlx_endpoint=_env("INSPECTOR_MLX_URL") or cls.mlx_endpoint,
+            detector_backend=(_env("INSPECTOR_DETECTOR") or "").strip().lower() or cls.detector_backend,
             omniparser_endpoint=_env("INSPECTOR_OMNIPARSER_URL"),
             omniparser_ref=_env("INSPECTOR_OMNIPARSER_REF", default=DEFAULT_OMNIPARSER_REF) or DEFAULT_OMNIPARSER_REF,
             driver_backend=_env("INSPECTOR_DRIVER", default="auto") or "auto",
             driver_model=_env("INSPECTOR_DRIVER_MODEL",
-                              default="claude-sonnet-4-6") or "claude-sonnet-4-6",
+                              default="claude-opus-5") or "claude-opus-5",
             macos_host=_env("INSPECTOR_MACOS_HOST"),
             macos_user=_env("INSPECTOR_MACOS_USER", default="admin") or "admin",
             macos_ssh_key=_env("INSPECTOR_MACOS_SSH_KEY"),

@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import io
 import re
+import subprocess
 import time
 from xml.etree import ElementTree
 
 from ..config import Config
-from ..models import ActionType, Surface
+from ..models import ActionType, Element, Surface
+from ..perception.geometry import visible_bbox
 from .base import InputAction, SurfaceAdapter
 
 # Android keyevent codes for the keys the loop emits (input keyevent <code>).
@@ -15,11 +18,19 @@ _KEYCODES = {
 }
 
 # uiautomator classes that are interactive even without clickable="true".
-_INTERACTIVE_CLASSES = ("Button", "EditText", "CheckBox", "Switch", "ImageButton", "RadioButton")
+_INTERACTIVE_CLASSES = ("Button", "EditText", "CheckBox", "Switch", "SeekBar", "Spinner")
+_BOUNDS = re.compile(r"\[(-?\d+),(-?\d+)\]\[(-?\d+),(-?\d+)\]")
+# A fresh file per dump prevents stale taps after a failed dump and isolates
+# concurrent sessions. Keep the hierarchy off shared storage.
+_DUMP_UI = (
+    'xml=$(mktemp /data/local/tmp/inspector-XXXXXX) || exit 1; '
+    "trap 'rm -f \"$xml\"' EXIT; "
+    'uiautomator dump "$xml" >/dev/null && cat "$xml"'
+)
 
 
 class AndroidAdapter(SurfaceAdapter):
-    """Drive an Android app on Redroid over adb (see infra/android-redroid/, docs/11 J).
+    """Drive a local emulator or attached Android device over adb.
 
     Same SurfaceAdapter contract as web/Electron — only the transport changes:
     screencap = eyes, `input` = hands, logcat = ears, uiautomator = the "DOM".
@@ -32,10 +43,13 @@ class AndroidAdapter(SurfaceAdapter):
     def __init__(self, config: Config, adb=None):
         self.config = config
         self.adb = adb           # AdbTransport; created in launch() if not injected
-        self.plane = None        # RedroidRuntime
+        self.plane = None
         self.package: str | None = None
+        self._last_pid: str | None = None
         self.activity: str | None = None
         self._size: tuple[int, int] | None = None
+        self.screen_title = ""
+        self._field_values = {}
 
     # --- lifecycle ---
     def launch(self, repo_path: str, dev_command: str | None = None) -> None:
@@ -46,7 +60,7 @@ class AndroidAdapter(SurfaceAdapter):
             return
 
         # 1) build the APK from source (gradle / expo prebuild), locally
-        from ..android_build import AndroidBuilder  # M2.3 — not yet implemented
+        from ..android_build import AndroidBuilder
 
         build = AndroidBuilder(self.config).build(repo_path)
         self.package, self.activity = build.package, build.activity
@@ -100,8 +114,6 @@ class AndroidAdapter(SurfaceAdapter):
         if self.config.android_serial:
             return self.config.android_serial
         try:
-            import subprocess
-
             from ..planes.android import _sdk_bin
             out = subprocess.run(
                 [_sdk_bin("platform-tools", "adb"), "devices"],
@@ -153,11 +165,14 @@ class AndroidAdapter(SurfaceAdapter):
             if t == ActionType.DOUBLE_CLICK:
                 self.adb.shell(f"input tap {action.x} {action.y}")
         elif t == ActionType.TYPE:
+            if action.x is not None and action.y is not None:
+                self.adb.shell(f"input tap {action.x} {action.y}")
             self.adb.shell(f"input text {escape_text(action.text or '')}")
         elif t == ActionType.KEY:
             code = keycode(action.key)
-            if code is not None:
-                self.adb.shell(f"input keyevent {code}")
+            if code is None:
+                raise ValueError("Unsupported Android key")
+            self.adb.shell(f"input keyevent {code}")
         elif t == ActionType.SCROLL:
             cx, cy = self._center()
             dist = 600 if action.direction != "up" else -600
@@ -170,20 +185,58 @@ class AndroidAdapter(SurfaceAdapter):
 
     # --- ears (the deterministic crash/error signal) ---
     def logs(self) -> list[str]:
-        # Scope to the app's process so logcat doesn't return other apps' noise (the
-        # background NullPointerExceptions we saw). If the app crashed (no pid), fall
-        # back to filtering the raw buffer to our package + crash markers.
+        # A crash removes the process before we read its stack. Keep its last PID
+        # so logcat still selects the app instead of every AndroidRuntime process.
         pid = self.adb.shell(f"pidof -s {self.package}").strip() if self.package else ""
-        raw = self.adb.logcat("crash,main", pid=pid or None)
+        if pid.isdigit():
+            self._last_pid = pid
+        raw = self.adb.logcat("crash,main", pid=self._last_pid)
         lines = [ln for ln in raw.splitlines() if ln.strip()]
-        if not pid and self.package:
+        if not self._last_pid and self.package:
             lines = filter_app_logs(lines, self.package)
         return lines
 
-    # --- the "DOM": view hierarchy for the missing-element oracle ---
+    def _hierarchy(self) -> str:
+        try:
+            return self.adb.shell(_DUMP_UI, timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def detect_elements(self, screenshot: bytes) -> list[Element] | None:
+        # wm size reports the natural orientation even when the display rotates.
+        # Both uiautomator and input tap use the current framebuffer coordinates.
+        from PIL import Image
+
+        try:
+            with Image.open(io.BytesIO(screenshot)) as frame:
+                self._size = frame.size
+        except (OSError, ValueError):
+            pass  # use the last known size or wm size
+        self.screen_title = ""
+        self._field_values = {}
+        root = _parse_hierarchy(self._hierarchy())
+        if root is None:
+            return None
+        foreground = root.find("node")
+        if self.package and foreground is not None and foreground.get("package") not in (
+            None, "", self.package,
+        ):
+            return []  # e.g. launcher icons after the activity crashed
+        content = root.find(".//node[@resource-id='android:id/content']")
+        headings = content if content is not None else root
+        self.screen_title = next((n.get("text") for n in headings.iter("node")
+                                  if not n.get("resource-id", "").endswith("/action_bar_title")
+                                  and n.get("class", "").endswith("TextView")
+                                  and n.get("text") and n.get("password") != "true"), "")
+        return _tap_targets(root, *self.screen_size(), self._field_values) or None
+
+    def control_state(self, element_id: int) -> dict:
+        if element_id in self._field_values:
+            return {"value": self._field_values[element_id]}
+        return {}
+
     def rendered_elements(self) -> list[str]:
-        xml = self.adb.shell("uiautomator dump /sdcard/ui.xml >/dev/null 2>&1; cat /sdcard/ui.xml")
-        return parse_uiautomator_labels(xml)
+        return parse_uiautomator_labels(self._hierarchy())
 
     def teardown(self) -> None:
         try:
@@ -216,7 +269,9 @@ class AndroidAdapter(SurfaceAdapter):
                 ssh_user=getattr(self.config, "android_ssh_user", None),
                 ssh_key=getattr(self.config, "android_ssh_key", None),
             )
-        return AdbTransport(serial=serial)  # local mode
+        from ..planes.android import _sdk_bin
+
+        return AdbTransport(serial=serial, adb_bin=_sdk_bin("platform-tools", "adb"))
 
 
 # --- pure helpers (unit-tested, no device) ---
@@ -277,33 +332,71 @@ def parse_wm_size(out: str) -> tuple[int, int] | None:
     return int(w), int(h)
 
 
-def parse_uiautomator_labels(xml: str) -> list[str]:
-    """Interactive elements actually on screen, from the uiautomator hierarchy. Pure.
-
-    The Android analog of the web DOM dump — the 'actually rendered' side of the
-    code-aware missing-element oracle.
-    """
+def _parse_hierarchy(xml: str) -> ElementTree.Element | None:
     xml = _extract_hierarchy(xml)
     if not xml:
-        return []
+        return None
     try:
-        root = ElementTree.fromstring(xml)
+        return ElementTree.fromstring(xml)
     except ElementTree.ParseError:
-        return []
-    out: list[str] = []
-    seen: set[str] = set()
+        return None
+
+
+def _controls(root: ElementTree.Element):
+    """Yield interactive nodes in tree order, including controls with no text."""
     for node in root.iter("node"):
         a = node.attrib
-        interactive = a.get("clickable") == "true" or any(
-            cls in a.get("class", "") for cls in _INTERACTIVE_CLASSES
-        )
-        if not interactive:
+        if a.get("visible-to-user") == "false":
             continue
-        label = (a.get("text") or a.get("content-desc") or "").strip()
-        if label and label not in seen:
-            seen.add(label)
-            out.append(label)
-    return out
+        role = a.get("class", "").rsplit(".", 1)[-1]
+        if (role.endswith(_INTERACTIVE_CLASSES) or a.get("clickable") == "true"
+                or a.get("checkable") == "true" or a.get("long-clickable") == "true"):
+            yield node, role.lower()
+
+
+def _label(node: ElementTree.Element) -> str:
+    # Compose often exposes a clickable parent with text on a child node.
+    for child in node.iter("node"):
+        a = child.attrib
+        text = "" if a.get("password") == "true" else a.get("text", "")
+        label = text.strip() or a.get("content-desc", "").strip() or a.get("hint", "").strip()
+        if label:
+            return label
+    return ""
+
+
+def parse_uiautomator_labels(xml: str) -> list[str]:
+    """Distinct visible labels for the missing-element check, even on disabled controls."""
+    root = _parse_hierarchy(xml)
+    if root is None:
+        return []
+    return list(dict.fromkeys(label for node, _ in _controls(root) if (label := _label(node))))
+
+
+def _tap_targets(root: ElementTree.Element, width: int, height: int, values=None) -> list[Element]:
+    """Turn visible Android controls into numbered, screen-relative tap targets."""
+    if width <= 0 or height <= 0:
+        return []
+    elements = []
+    for node, role in _controls(root):
+        bounds = _BOUNDS.fullmatch(node.get("bounds", ""))
+        if not bounds or node.get("enabled") == "false":
+            continue
+        x1, y1, x2, y2 = map(int, bounds.groups())
+        bbox = visible_bbox(x1, y1, x2, y2, width, height)
+        if not bbox:
+            continue
+        label = _label(node) or node.get("resource-id", "").rsplit("/", 1)[-1]
+        if values is not None and role.endswith("edittext") and node.get("password") != "true":
+            values[len(elements)] = node.get("text", "")
+        elements.append(Element(
+            id=len(elements), label=label, role=role,
+            bbox=bbox,
+            interactivity=True, source="uiautomator", selector=node.get("resource-id", ""),
+            caption=node.get("content-desc", "") or node.get("hint", ""),
+            input_type="password" if node.get("password") == "true" else "",
+        ))
+    return elements
 
 
 def _extract_hierarchy(xml: str) -> str | None:
